@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { USER_TABLES_SQL } from "../src/upgrade/kb.ts";
@@ -9,23 +9,62 @@ import { AGG_RE, COLS_RE, EXT_RE, MD5_RE, mockDb, PK_RE, TBL_RE } from "./suppor
 const REPO_ROOT = join(import.meta.dir, "..");
 const FIXTURE = "./test/support/card24-rowlevel.fixture.ts";
 
+type Outcome = "pass" | "fail" | "skip";
+
+/**
+ * Pure: per-test outcomes from bun's JUnit XML. A test is "fail" when its
+ * <testcase> holds a <failure> or <error>, "skip" for <skipped>, else "pass".
+ */
+function junitOutcomes(xml: string): Record<string, Outcome> {
+  const decode = (s: string) =>
+    s
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&amp;/g, "&");
+  const out: Record<string, Outcome> = {};
+  for (const chunk of xml.split("<testcase ").slice(1)) {
+    const name = /^[^>]*?\bname="([^"]*)"/.exec(chunk)?.[1];
+    if (name === undefined) continue;
+    const body = chunk.split("</testcase>")[0] ?? "";
+    out[decode(name)] = /<(failure|error)\b/.test(body)
+      ? "fail"
+      : /<skipped\b/.test(body)
+        ? "skip"
+        : "pass";
+  }
+  return out;
+}
+
 /**
  * Run the row-level fixture in a fresh bun process. CARD24_STUB_RECONCILE=pass
  * swaps reconcile for the always-match stub (the mutation under test).
+ *
+ * Results come from bun's JUnit reporter, not from the text reporter: when
+ * CLAUDECODE, CLAUDE_CODE_ENTRYPOINT or AI_AGENT is set (an agent shell) bun
+ * hides the "(pass)" lines, so a match on that text fails there (work-pgmig#28).
+ * The JUnit file carries every test's outcome whatever the environment.
  */
-async function runFixture(stub: "" | "pass"): Promise<{ code: number; out: string }> {
-  const proc = Bun.spawn([process.execPath, "test", FIXTURE], {
-    cwd: REPO_ROOT,
-    env: { ...process.env, CARD24_STUB_RECONCILE: stub },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [out, err, code] = await Promise.all([
+async function runFixture(
+  stub: "" | "pass",
+): Promise<{ code: number; results: Record<string, Outcome> }> {
+  const xmlPath = join(mkdtempSync(join(tmpdir(), "pgmig-card24-junit-")), "junit.xml");
+  const proc = Bun.spawn(
+    [process.execPath, "test", FIXTURE, "--reporter=junit", `--reporter-outfile=${xmlPath}`],
+    {
+      cwd: REPO_ROOT,
+      env: { ...process.env, CARD24_STUB_RECONCILE: stub },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [, , code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  return { code, out: `${out}\n${err}` };
+  return { code, results: junitOutcomes(readFileSync(xmlPath, "utf8")) };
 }
 
 describe("diffTableSets pure-function negative controls (card24)", () => {
@@ -90,23 +129,37 @@ describe("upgradeVerify negative controls (card24)", () => {
   // engine.test.ts mock.module stub would otherwise replace reconcile here.
   test("card24r3: row-level negative controls run in an isolated process and FAIL verify", async () => {
     const r = await runFixture("");
-    expect(r.out).toContain("(pass) card24: one row changed on target -> verify FAILS");
-    expect(r.out).toContain("(pass) card24: one row missing on target -> verify FAILS");
-    expect(r.out).toContain("(pass) card24: missing table on target -> verify FAILS");
-    expect(r.out).not.toContain("(fail)");
+    expect(r.results).toEqual({
+      "card24: missing table on target -> verify FAILS": "pass",
+      "card24: one row changed on target -> verify FAILS": "pass",
+      "card24: one row missing on target -> verify FAILS": "pass",
+    });
     expect(r.code).toBe(0);
   });
 
   test("card24redo: stubbed reconcile comparison (ok = ok && true) makes the row-level controls FAIL", async () => {
     const r = await runFixture("pass");
-    // verify reports PASS for a changed row under the stub ...
-    expect(r.out).toContain("(pass) card24redo: stubbed comparison lets a changed row PASS");
-    // ... so the row-level controls must catch it.
-    expect(r.out).toContain("(fail) card24: one row changed on target -> verify FAILS");
-    expect(r.out).toContain("(fail) card24: one row missing on target -> verify FAILS");
-    // missing table does not depend on the comparison: still passes.
-    expect(r.out).toContain("(pass) card24: missing table on target -> verify FAILS");
+    expect(r.results).toEqual({
+      // missing table does not depend on the comparison: still passes.
+      "card24: missing table on target -> verify FAILS": "pass",
+      // verify reports PASS for a changed row under the stub ...
+      "card24redo: stubbed comparison lets a changed row PASS (the mutation the controls must catch)":
+        "pass",
+      // ... so the row-level controls must catch it.
+      "card24: one row changed on target -> verify FAILS": "fail",
+      "card24: one row missing on target -> verify FAILS": "fail",
+    });
     expect(r.code).not.toBe(0);
+  });
+
+  test("junitOutcomes reads pass / fail / skip and decodes entities", () => {
+    const xml = [
+      '<testsuite><testcase name="a -&gt; b" classname="" time="0.1" />',
+      '<testcase name="c" classname="">',
+      '<failure type="AssertionError" /></testcase>',
+      '<testcase name="d &amp; e"><skipped /></testcase></testsuite>',
+    ].join("\n");
+    expect(junitOutcomes(xml)).toEqual({ "a -> b": "pass", c: "fail", "d & e": "skip" });
   });
 });
 
