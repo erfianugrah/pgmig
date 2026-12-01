@@ -712,6 +712,12 @@ function registerUpgradeGroup(parent: Command, alias?: string): void {
       "also dump the auth schema row data separately (deferred-FK restore)",
       false,
     )
+    .option("--to <major>", "target Postgres major version the doctor step audits against", "17")
+    .option(
+      "--skip-doctor",
+      "do not run `upgrade doctor` before the dump (a doctor blocker otherwise stops the capture)",
+      false,
+    )
     .action(async (o) => {
       const url = resolveSourceUrl(o.dbUrl);
       const db = connectSourceOnly(url);
@@ -722,6 +728,8 @@ function registerUpgradeGroup(parent: Command, alias?: string): void {
           force: Boolean(o.force),
           allSchemas: Boolean(o.allSchemas),
           withAuthData: Boolean(o.withAuthData),
+          to: Number(o.to),
+          skipDoctor: Boolean(o.skipDoctor),
         });
         if (!r.ok) process.exitCode = 1;
       } catch (e) {
@@ -781,7 +789,12 @@ function registerUpgradeGroup(parent: Command, alias?: string): void {
         "(SOURCE_DB_URL = pre-upgrade copy, TARGET_DB_URL = upgraded cluster)",
     )
     .option("--include-managed", "also diff Supabase-managed schemas (auth/storage/...)", false)
-    .option("--out-dir <path>", "directory for the reconcile JSON report", "ledger")
+    .option(
+      "--out-dir <path>",
+      "directory for the reconcile JSON report (inside a `docker run --rm` container mount it, " +
+        "or the report is gone on exit; the per-table summary at the end of the run stays in the log)",
+      "ledger",
+    )
     .option("--max-examples <n>", "max divergent rows to report per table", "20")
     .action(async (o) => {
       // Deliberately NOT loadSecrets(): upgrade verify needs exactly two DB

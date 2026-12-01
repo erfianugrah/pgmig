@@ -482,7 +482,9 @@ SOURCE_DB_URL="postgresql://postgres:password@db.<ref>.supabase.co:5432/postgres
 
 **What it does:** Dumps roles, schema, and data into a local directory (`capture/`). Creates a
 `manifest.json` with version, size, and extension inventory. Refuses to capture if the database
-is larger than `--max-gb` (10 GB default) unless `--force` is used.
+is larger than `--max-gb` (10 GB default) unless `--force` is used. Before dumping it runs the
+Step C1 doctor audit against the source (`--to <major>`, default 17); a hard blocker stops the
+capture, and `--skip-doctor` captures anyway.
 
 **For Supabase sources with auth data:**
 ```bash
@@ -537,6 +539,12 @@ SOURCE_DB_URL="postgresql://localhost:5433/pre" \
 **What it does:** Compares the pre-upgrade copy (at `SOURCE_DB_URL`) and the upgraded cluster
 (at `TARGET_DB_URL`) using chunked-checksum reconcile. Also checks extension versions, auth
 schema row sanity, and md5-role status. Exit 0 = data-identical, exit 1 = divergence found.
+
+The run ends with a per-table summary (one row per table: `OK`, `DIFF` with the mismatched-bucket
+count, or `MISSING` on the upgraded cluster) and the path of the reconcile JSON report. In a
+`docker run --rm` container that report is deleted with the container: mount `--out-dir` to keep
+it (`-v "$PWD/ledger:/ledger" ... upgrade verify --out-dir /ledger`). Without the mount the
+per-table summary in the container log is what remains.
 
 **Expected output (pass):**
 ```
@@ -743,6 +751,8 @@ bun start upgrade doctor --to 17
 # --force: capture even above --max-gb
 # --all-schemas: include Supabase-managed schemas
 # --with-auth-data: also dump auth schema row data separately
+# --to <major>: target major the doctor step audits against (default: 17)
+# --skip-doctor: do not run `upgrade doctor` before the dump (a doctor blocker otherwise stops the capture)
 bun start upgrade capture --out-dir capture --max-gb 10
 ```
 
@@ -766,8 +776,9 @@ bun start upgrade lab --capture-dir capture --runs 3 --keep
 ```bash
 # Prove the upgraded cluster is data-identical via chunked-checksum reconcile.
 # --include-managed: also diff Supabase-managed schemas (auth/storage/...)
-# --out-dir <path>: directory for reconcile JSON report (default: ledger)
+# --out-dir <path>: directory for reconcile JSON report (default: ledger); mount it in a `docker run --rm` container or the report is lost on exit
 # --max-examples <n>: max divergent rows to report per table (default: 20)
+# Ends with a per-table summary (OK / DIFF / MISSING per table) and the report path.
 bun start upgrade verify
 ```
 

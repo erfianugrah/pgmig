@@ -59,7 +59,7 @@ export function classifyRows(
   }
   return out;
 }
-type TableReport = {
+export type TableReport = {
   table: string;
   mode: ReconcileMode;
   buckets: number;
@@ -69,6 +69,9 @@ type TableReport = {
   examples: DrillExample[];
   match: boolean;
 };
+
+/** What a finished reconcile hands to `opts.onComplete` (per-table results + where the JSON went). */
+export type ReconcileDone = { reports: TableReport[]; ledgerOk: boolean; reportPath: string };
 
 // L-11: both source and target scans are launched concurrently via Promise.all.
 // This halves wall-clock time but doubles peak I/O on both machines simultaneously.
@@ -102,7 +105,14 @@ export async function reconcile(
   source: Db,
   target: Db,
   cfg: Config,
-  opts: { mode?: ReconcileMode; buckets?: number; maxExamples?: number; outDir?: string } = {},
+  opts: {
+    mode?: ReconcileMode;
+    buckets?: number;
+    maxExamples?: number;
+    outDir?: string;
+    /** Called once after the JSON report is written, with the per-table results. */
+    onComplete?: (done: ReconcileDone) => void;
+  } = {},
 ): Promise<boolean> {
   const mode: ReconcileMode = opts.mode ?? "chunked";
   const buckets = opts.buckets ?? 256;
@@ -166,6 +176,7 @@ export async function reconcile(
   const outPath = `${outDir}/reconcile-${Date.now()}.json`;
   writeFileSync(outPath, JSON.stringify({ reports, ledgerOk }, null, 2));
   log.detail(`report written to ${outPath}`);
+  opts.onComplete?.({ reports, ledgerOk, reportPath: outPath });
 
   const allMatch = reports.every((r) => r.match) && ledgerOk;
   allMatch

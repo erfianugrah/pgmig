@@ -3,7 +3,7 @@ import type { Db } from "../db.ts";
 import { log } from "../log.ts";
 import { SUPABASE_MANAGED_SCHEMAS } from "../steps/bootstrap.ts";
 import { diffExtensionVersions, type ExtVersionRow } from "../steps/doctor.ts";
-import { reconcile } from "../steps/reconcile.ts";
+import { type ReconcileDone, reconcile, type TableReport } from "../steps/reconcile.ts";
 import { filterManagedTables, MD5_ROLES_SQL, USER_TABLES_SQL } from "./kb.ts";
 
 /**
@@ -53,6 +53,65 @@ export function diffTableSets(
   };
 }
 
+const STATUS_WIDTH = 9; // "MISSING" plus two spaces
+
+export interface TableSummaryRow {
+  status: "OK" | "DIFF" | "MISSING";
+  table: string;
+  text: string;
+}
+
+export interface TableSummary {
+  rows: TableSummaryRow[];
+  identical: number;
+  differ: number;
+  missing: number;
+  headline: string;
+}
+
+/**
+ * Pure: one row per table for the end-of-run summary. `upgrade verify` runs
+ * for a long time and its JSON report (`--out-dir`) is lost when the process
+ * is a `docker run --rm` container with no mounted volume; this is what the
+ * operator still has in the container log.
+ */
+export function summarizeTables(input: {
+  reports: TableReport[];
+  missingOnTarget: string[];
+}): TableSummary {
+  const rows: TableSummaryRow[] = input.reports.map((r) => {
+    const differs = !r.match || r.sourceRows !== r.targetRows;
+    const status = differs ? "DIFF" : "OK";
+    const head = `${status.padEnd(STATUS_WIDTH)}${r.table}  src=${r.sourceRows} tgt=${r.targetRows}`;
+    return {
+      status,
+      table: r.table,
+      text: differs ? `${head} mismatched buckets=${r.mismatchedBuckets.length}` : head,
+    };
+  });
+  for (const t of input.missingOnTarget) {
+    rows.push({
+      status: "MISSING",
+      table: t,
+      text: `${"MISSING".padEnd(STATUS_WIDTH)}${t}  only on the pre-upgrade copy`,
+    });
+  }
+  const count = (s: TableSummaryRow["status"]) => rows.filter((r) => r.status === s).length;
+  const identical = count("OK");
+  const differ = count("DIFF");
+  const missing = count("MISSING");
+  const n = rows.length;
+  return {
+    rows,
+    identical,
+    differ,
+    missing,
+    headline:
+      `${n} table${n === 1 ? "" : "s"}: ${identical} identical, ${differ} differ, ` +
+      `${missing} missing on the upgraded cluster`,
+  };
+}
+
 async function tablesOn(db: Db): Promise<string[]> {
   const rows = await db.unsafe<{ name: string }[]>(USER_TABLES_SQL);
   return rows.map((r) => r.name);
@@ -93,10 +152,14 @@ export async function upgradeVerify(
     reconcile: { tables: common.map((name) => ({ name })) },
     watchdog: {},
   });
+  let reconciled: ReconcileDone | undefined;
   const reconcileOk = await reconcile(source, target, cfg, {
     mode: "chunked",
     outDir: opts.outDir ?? "ledger",
     maxExamples: opts.maxExamples ?? 20,
+    onComplete: (done) => {
+      reconciled = done;
+    },
   });
   ok = ok && reconcileOk;
 
@@ -154,6 +217,24 @@ export async function upgradeVerify(
     }
   } catch {
     log.detail("md5-role check skipped (pg_authid not readable with these credentials)");
+  }
+
+  log.step("upgrade verify: per-table summary");
+  const summary = summarizeTables({
+    reports: reconciled?.reports ?? [],
+    missingOnTarget,
+  });
+  if (summary.rows.length > 0) {
+    log.detail(summary.headline);
+    for (const row of summary.rows) (row.status === "OK" ? log.ok : log.err)(row.text);
+  } else {
+    log.detail("no per-table results (reconcile did not finish)");
+  }
+  if (reconciled) {
+    log.detail(
+      `reconcile report: ${reconciled.reportPath} (inside a docker run --rm container it is ` +
+        "gone on exit unless --out-dir is a mounted volume)",
+    );
   }
 
   log.step("upgrade verify: summary");

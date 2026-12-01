@@ -11,6 +11,7 @@ import {
   redactArgv,
   SUPABASE_MANAGED_SCHEMAS,
 } from "../steps/bootstrap.ts";
+import { type UpgradeDoctorReport, upgradeDoctor } from "./doctor.ts";
 import { DB_SIZE_SQL, EXTENSION_INVENTORY_SQL, SERVER_VERSION_SQL } from "./kb.ts";
 import { isSupabaseProject } from "./source.ts";
 
@@ -87,6 +88,37 @@ export interface CaptureOpts {
   allSchemas?: boolean;
   /** ALSO dump the auth schema row data separately (deferred-FK restore file). */
   withAuthData?: boolean;
+  /** Target major the doctor step audits against. */
+  to: number;
+  /** Opt out of the doctor step that runs before the dump. */
+  skipDoctor?: boolean;
+}
+
+/**
+ * The doctor step of the upgrade flow (work-pgmig#25 item 6): `upgrade doctor`
+ * runs against the source before anything is dumped, so extensions, reg*
+ * columns, slots and md5 roles surface at capture time instead of after a lab
+ * run. A hard blocker stops the capture (same shape as the size guard);
+ * `--skip-doctor` is the explicit opt-out.
+ */
+export async function captureDoctorGate(
+  db: Db,
+  sourceUrl: string,
+  opts: { to: number; skipDoctor?: boolean },
+): Promise<{ proceed: boolean; report?: UpgradeDoctorReport }> {
+  if (opts.skipDoctor) {
+    log.warn("upgrade capture: doctor skipped (--skip-doctor)");
+    return { proceed: true };
+  }
+  const report = await upgradeDoctor(db, { to: opts.to, sourceUrl });
+  if (report.fail > 0) {
+    log.err(
+      `doctor reported ${report.fail} blocker(s) for PG ${opts.to}: capture stopped before dumping. ` +
+        "Fix them, or re-run with --skip-doctor to capture anyway.",
+    );
+    return { proceed: false, report };
+  }
+  return { proceed: true, report };
 }
 
 export interface CaptureResult {
@@ -126,6 +158,9 @@ export async function upgradeCapture(
     return { ok: false, manifestPath: "", sizeBytes };
   }
   log.ok(`database ${gib.toFixed(2)} GiB (guard ${opts.maxCaptureGb} GiB)`);
+
+  const gate = await captureDoctorGate(db, sourceUrl, opts);
+  if (!gate.proceed) return { ok: false, manifestPath: "", sizeBytes };
 
   mkdirSync(opts.outDir, { recursive: true });
   const rolesFile = `${opts.outDir}/roles.sql`;

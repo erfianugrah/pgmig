@@ -22,8 +22,20 @@ versions may carry behaviour changes.
   missing; with the IPv4 add-on on the source, how to read the target's IPv4
   address. A blocked target hangs `CREATE SUBSCRIPTION` instead of failing.
 
+- **`upgrade verify` ends with a per-table summary**: one row per table (OK,
+  DIFF with the mismatched-bucket count, or MISSING on the upgraded cluster)
+  and the reconcile report path, printed before the verdict. The JSON report in
+  `--out-dir` is lost when verify runs in a `docker run --rm` container with no
+  mounted volume; the summary stays in the container log. The README now says
+  to mount `--out-dir`.
+
 ### Changed
 
+- **`upgrade capture` runs `upgrade doctor` first.** The doctor audit of the
+  source (extensions, `reg*` columns, logical slots, md5 roles) runs after the
+  size guard and before the dump; a hard blocker stops the capture. New
+  `--to <major>` (default 17) picks the target major and `--skip-doctor` opts
+  out.
 - **`replicate` refuses service-owned tables** (`auth`, `storage`, `realtime`,
   `supabase_functions`, `supabase_migrations`, `vault`) on a Supabase-shaped
   source.
