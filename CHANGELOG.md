@@ -22,6 +22,18 @@ versions may carry behaviour changes.
   missing; with the IPv4 add-on on the source, how to read the target's IPv4
   address. A blocked target hangs `CREATE SUBSCRIPTION` instead of failing.
 
+- **`upgrade verify --integrity`**: post-upgrade integrity gate, read-only on
+  the upgraded cluster. Six checks, each `OK` / `WARN` / `FAIL` / `NOT RUN`:
+  amcheck (`bt_index_check` with `heapallindexed` on every user btree index,
+  time-bounded with progress; `--heap` adds `verify_heapam` with TOAST checks;
+  never creates the extension unless `--install-amcheck`), owned sequences
+  behind their column's max, invalid indexes, collation version mismatches,
+  server-log corruption signatures (XX000/XX001/XX002, missing and unexpected
+  TOAST chunks, `uncommitted xmin`, invalid pages, zero-page indexes), and a
+  timestamped `age(datfrozenxid)` record in `--out-dir` that a re-run 24 h
+  later compares. Only `FAIL` exits 1. With the gate on, a reconcile that dies
+  reading a damaged row no longer hides the gate; verify still fails.
+
 - **`upgrade verify` ends with a per-table summary**: one row per table (OK,
   DIFF with the mismatched-bucket count, or MISSING on the upgraded cluster)
   and the reconcile report path, printed before the verdict. The JSON report in

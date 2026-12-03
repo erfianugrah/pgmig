@@ -796,7 +796,49 @@ function registerUpgradeGroup(parent: Command, alias?: string): void {
       "ledger",
     )
     .option("--max-examples <n>", "max divergent rows to report per table", "20")
+    .option(
+      "--integrity",
+      "also run the post-upgrade integrity gate on the upgraded cluster (read-only): amcheck, " +
+        "owned sequences vs max(column), invalid indexes, collation versions, server-log " +
+        "corruption signatures, freeze progress; exit 1 on any FAIL",
+      false,
+    )
+    .option(
+      "--heap",
+      "with --integrity: also run amcheck verify_heapam (+TOAST) on user tables (slow)",
+      false,
+    )
+    .option(
+      "--install-amcheck",
+      "with --integrity: CREATE EXTENSION amcheck when missing (superuser; dropped again after the run)",
+      false,
+    )
+    .option(
+      "--amcheck-budget <minutes>",
+      "with --integrity: time budget per amcheck phase, 0 = unbounded",
+      "15",
+    )
+    .option(
+      "--log-since <timestamp>",
+      "with --integrity: only count server-log lines at or after 'YYYY-MM-DD HH:MM:SS' (server log timezone)",
+    )
     .action(async (o) => {
+      if (!o.integrity && (o.heap || o.installAmcheck || o.logSince)) {
+        log.err("--heap, --install-amcheck and --log-since only apply with --integrity");
+        process.exitCode = 1;
+        return;
+      }
+      if (o.logSince && !/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(o.logSince)) {
+        log.err("--log-since must look like 'YYYY-MM-DD HH:MM:SS'");
+        process.exitCode = 1;
+        return;
+      }
+      const budgetMin = Number(o.amcheckBudget);
+      if (!Number.isFinite(budgetMin) || budgetMin < 0) {
+        log.err("--amcheck-budget must be a number of minutes, 0 or more");
+        process.exitCode = 1;
+        return;
+      }
       // Deliberately NOT loadSecrets(): upgrade verify needs exactly two DB
       // URLs. A stale/placeholder SOURCE_REPLICATION_URL or PAT in the
       // inherited env / auto-loaded .env must not block a lab verify.
@@ -810,6 +852,14 @@ function registerUpgradeGroup(parent: Command, alias?: string): void {
           includeManaged: Boolean(o.includeManaged),
           outDir: o.outDir,
           maxExamples: Number(o.maxExamples),
+          integrity: o.integrity
+            ? {
+                heap: Boolean(o.heap),
+                installAmcheck: Boolean(o.installAmcheck),
+                amcheckBudgetMs: Math.round(budgetMin * 60_000),
+                since: o.logSince,
+              }
+            : undefined,
         });
         if (!ok) process.exitCode = 1;
       } catch (e) {

@@ -566,6 +566,25 @@ count, or `MISSING` on the upgraded cluster) and the path of the reconcile JSON 
 it (`-v "$PWD/ledger:/ledger" ... upgrade verify --out-dir /ledger`). Without the mount the
 per-table summary in the container log is what remains.
 
+**Integrity gate (`--integrity`).** A checksum reconcile cannot see damage that only breaks other
+code paths: `pg_upgrade` has reported success on a target with missing TOAST chunks, a zero-page
+index and a sequence behind its table. `upgrade verify --integrity` adds six read-only checks on the
+upgraded cluster, each printed as `OK`, `WARN`, `FAIL` or `NOT RUN`; only `FAIL` makes verify exit 1.
+
+| Check | What it looks at |
+|---|---|
+| `amcheck` | `bt_index_check(..., heapallindexed => true)` on every btree index of user schemas (smallest first, 15 min budget per phase, `--amcheck-budget`); with `--heap`, `verify_heapam` with TOAST checks on user tables. Every failure is collected. amcheck is never created unless you pass `--install-amcheck` (superuser; dropped again after the run); otherwise the check is `NOT RUN` and prints the `CREATE EXTENSION amcheck` to run |
+| `sequences` | every column-owned sequence (serial and identity) has `last_value >= max(column)`; a sequence behind its table means duplicate-key errors after cutover (the fix is printed) |
+| `invalid-indexes` | `pg_index.indisvalid` or `indisready` false |
+| `collation` | recorded collation versions (`pg_database.datcollversion` on PG15+, `pg_collation.collversion`) against the installed ones: a mismatch means indexes on text columns need a `REINDEX` |
+| `server-log` | counts SQLSTATE `XX000`/`XX001`/`XX002` and the messages `could not access status of transaction`, `uncommitted xmin`, `missing chunk number`, `unexpected chunk number`, `invalid page in block`, `contains unexpected zero page` in the server log (needs `pg_ls_logdir` + `pg_read_binary_file`, i.e. superuser, or `pg_monitor` plus `GRANT EXECUTE ON FUNCTION pg_read_binary_file(text, bigint, bigint)`, and a `log_directory`); otherwise `NOT RUN` with the `grep` to run by hand. `--log-since 'YYYY-MM-DD HH:MM:SS'` skips lines before a fix. `uncommitted xmin` (a tuple hinted committed whose xmin `pg_xact` reports aborted) only surfaces when VACUUM tries to freeze it; a clean amcheck run did not catch it in the case this gate comes from, so the log is what flags it |
+| `freeze` | `age(datfrozenxid)` per database, appended with a timestamp to `<out-dir>/freeze-progress.json`; a re-run at least 24 h later reports whether `datfrozenxid` advanced and `FAIL`s when it did not although the age is past `autovacuum_freeze_max_age` |
+
+The checks run against the one database in `TARGET_DB_URL`; run verify once per database for amcheck,
+sequences, indexes and collations (freeze and the log are cluster-wide). The full result is written to
+`<out-dir>/integrity-<epoch>.json` (mount `--out-dir` in a `docker run --rm` container). If reconcile
+dies reading a damaged row, the gate still runs and verify fails.
+
 **Expected output (pass):**
 ```
 VERIFY PASSED -- all tables checksum-identical
@@ -798,6 +817,13 @@ bun start upgrade lab --capture-dir capture --runs 3 --keep
 # --include-managed: also diff Supabase-managed schemas (auth/storage/...)
 # --out-dir <path>: directory for reconcile JSON report (default: ledger); mount it in a `docker run --rm` container or the report is lost on exit
 # --max-examples <n>: max divergent rows to report per table (default: 20)
+# --integrity: also run the post-upgrade integrity gate on the upgraded cluster (read-only;
+#   amcheck, owned sequences, invalid indexes, collation versions, server log, freeze progress);
+#   FAIL exits 1, NOT RUN is listed. See Step C4.
+#   --heap: add amcheck verify_heapam (+TOAST) on user tables (slow)
+#   --install-amcheck: CREATE EXTENSION amcheck when missing (superuser; dropped after the run)
+#   --amcheck-budget <minutes>: time budget per amcheck phase (default 15, 0 = unbounded)
+#   --log-since <timestamp>: only count server-log lines at or after 'YYYY-MM-DD HH:MM:SS'
 # Ends with a per-table summary (OK / DIFF / MISSING per table) and the report path.
 bun start upgrade verify
 ```
@@ -1050,6 +1076,8 @@ src/
     capture.ts        dump roles + schema + data for upgrade lab
     lab.ts            Docker lab: time pg_upgrade N times
     verify.ts         prove upgraded cluster is data-identical
+    verify-integrity*.ts  post-upgrade integrity gate (amcheck, sequences, invalid indexes,
+                      collation, server log, freeze progress)
     source.ts         source-only connection helpers
   rehearsal/
     schema.sql        sandbox / rehearse-run fixture

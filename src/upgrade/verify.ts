@@ -5,6 +5,7 @@ import { SUPABASE_MANAGED_SCHEMAS } from "../steps/bootstrap.ts";
 import { diffExtensionVersions, type ExtVersionRow } from "../steps/doctor.ts";
 import { type ReconcileDone, reconcile, type TableReport } from "../steps/reconcile.ts";
 import { filterManagedTables, MD5_ROLES_SQL, USER_TABLES_SQL } from "./kb.ts";
+import { type IntegrityOpts, runIntegrityGate } from "./verify-integrity.ts";
 
 /**
  * `upgrade verify` - prove the upgraded cluster is data-identical to the
@@ -21,6 +22,7 @@ import { filterManagedTables, MD5_ROLES_SQL, USER_TABLES_SQL } from "./kb.ts";
  *      need an explicit ALTER EXTENSION ... UPDATE)
  *   4. auth-schema row-count sanity, when present on both
  *   5. md5-password roles still present on the upgraded cluster (cannot log in)
+ *   6. with `integrity`: the post-upgrade integrity gate (verify-integrity.ts)
  */
 
 export interface UpgradeVerifyOpts {
@@ -28,6 +30,8 @@ export interface UpgradeVerifyOpts {
   includeManaged?: boolean;
   outDir?: string;
   maxExamples?: number;
+  /** Run the post-upgrade integrity gate on the upgraded cluster (off when unset). */
+  integrity?: Omit<IntegrityOpts, "outDir" | "includeManaged" | "onResult">;
 }
 
 export interface TableSetDiff {
@@ -153,14 +157,23 @@ export async function upgradeVerify(
     watchdog: {},
   });
   let reconciled: ReconcileDone | undefined;
-  const reconcileOk = await reconcile(source, target, cfg, {
-    mode: "chunked",
-    outDir: opts.outDir ?? "ledger",
-    maxExamples: opts.maxExamples ?? 20,
-    onComplete: (done) => {
-      reconciled = done;
-    },
-  });
+  let reconcileOk = false;
+  try {
+    reconcileOk = await reconcile(source, target, cfg, {
+      mode: "chunked",
+      outDir: opts.outDir ?? "ledger",
+      maxExamples: opts.maxExamples ?? 20,
+      onComplete: (done) => {
+        reconciled = done;
+      },
+    });
+  } catch (e) {
+    // Reading a row with a damaged TOAST pointer raises mid-scan. Without the
+    // integrity gate that error is the whole verdict (rethrown); with it, the
+    // gate below is the diagnostic that names the damage, so it must still run.
+    if (!opts.integrity) throw e;
+    log.err(`reconcile aborted: ${e instanceof Error ? e.message : String(e)}`);
+  }
   ok = ok && reconcileOk;
 
   log.step("upgrade verify: extension versions");
@@ -217,6 +230,16 @@ export async function upgradeVerify(
     }
   } catch {
     log.detail("md5-role check skipped (pg_authid not readable with these credentials)");
+  }
+
+  if (opts.integrity) {
+    log.step("upgrade verify: post-upgrade integrity gate (read-only, upgraded cluster)");
+    const gate = await runIntegrityGate(target, {
+      ...opts.integrity,
+      includeManaged: opts.includeManaged,
+      outDir: opts.outDir ?? "ledger",
+    });
+    ok = ok && !gate.failed;
   }
 
   log.step("upgrade verify: per-table summary");
