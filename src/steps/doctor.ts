@@ -16,6 +16,7 @@ import {
   checkReplicationCapacity,
   subscribeGrantSQL,
 } from "./checks.ts";
+import { checkTargetParity } from "./doctor-target.ts";
 import { checkSourceRestrictions, type NetDeps } from "./network-check.ts";
 
 /**
@@ -356,6 +357,7 @@ export async function doctor(
       if (tgtReach.ok) {
         ok(`target reachable (${tgt.host})`);
         await targetChecks(source, target, cfg, srcReach.ok, { ok, warn, fail });
+        if (srcReach.ok) await checkTargetParity(source, target, secrets, { ok, warn, fail });
       } else {
         warn(
           `target not reachable yet (${tgt.host}) — expected during prep before it's created: ${reachHint(tgtReach.error, tgt)}`,

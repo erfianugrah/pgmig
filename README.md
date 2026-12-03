@@ -210,7 +210,10 @@ bun start doctor --source-only
 
 **What it does:** Checks the source database for readiness: connection shape (pooler vs direct),
 WAL level, replica identity, extension versions, cross-schema foreign keys, and any custom
-Postgres config that won't be replicated. Exit code 0 = pass, 1 = fail.
+Postgres config that won't be replicated. Without `--source-only` and with a reachable target it
+also compares source and target: the target's lock-table capacity against the number of relations
+the schema load creates, default locale and the collations behind indexed columns, and CPU
+architecture. Exit code 0 = pass, 1 = fail.
 
 **Expected output (pass):**
 ```
@@ -610,7 +613,8 @@ Every command listed here. Run any of these with `bun start <command>`.
 
 ```bash
 # Readiness checklist: connection shape, wal_level, replica identity, extension versions,
-# cross-schema FKs, foreign replication slots, custom GUC overrides.
+# cross-schema FKs, foreign replication slots, custom GUC overrides; with a target: lock-table
+# capacity vs schema size, locale/collation parity, CPU architecture.
 # --source-only skips target checks (use when target isn't created yet)
 bun start doctor --source-only
 ```
@@ -934,6 +938,7 @@ bun start rehearse writer --ledger ledger/written_ids.log
 | After cutover, a custom login role cannot connect to the target | Database roles are dumped without passwords (`pg_dumpall --roles-only --no-role-passwords`). The role exists on the target but has no password. | Reset the password on the target: `ALTER ROLE <name> WITH PASSWORD '<new-password>';` |
 | `upgrade doctor` warns about roles using `md5` passwords | The source uses `md5` password encryption, which is deprecated (or removed) on the target major version. After upgrade, these roles cannot authenticate. | Change each role to use `scram-sha-256`: `ALTER ROLE <name> WITH PASSWORD '<password>';` (this automatically upgrades to scram-sha-256). |
 | `upgrade doctor` fails on `operator does not exist: public.ltree = public.ltree` (or hstore, ...) | pg_dump saves `search_path = ''` and writes `IS DISTINCT FROM`, `NULLIF` and simple `CASE` without an operator name, so the restore finds only `pg_catalog` operators. citext restores without error but compares as text. | Cast both sides to text, or write the comparison with a qualified operator (`a OPERATOR(public.=) b`), then recreate the trigger, constraint, index, policy or view before the upgrade. |
+| `bootstrap` fails with `out of shared memory` (SQLSTATE 53200, hint `max_locks_per_transaction`); `doctor` reports `target lock table too small` | The schema restore is one transaction (`psql --single-transaction`), and every relation it creates (tables, indexes, sequences, views, TOAST tables) keeps its lock until the commit. The target's lock table holds `max_locks_per_transaction x (max_connections + autovacuum workers + max_worker_processes + max_wal_senders + 2 + max_prepared_transactions)` entries (PG17), and the schema needs more. | Raise `max_locks_per_transaction` on the target to the value `doctor` prints and restart (server start only). On Supabase: `supabase postgres-config update --remote=<ref> --experimental --config max_locks_per_transaction=<n>`. |
 | `doctor` reports extension version mismatch between source and target | An extension is installed on both sides but at different versions. The target may have a newer version that is not backward-compatible. | Update the extension on the target: `ALTER EXTENSION <name> UPDATE TO '<version>';` or match the source version. |
 | `watch` aborts: `WAL watchdog: retained WAL exceeds limit` | The replication slot is retaining too much WAL on the source, filling up disk space. The watchdog aborts to prevent the source from running out of disk. | Either increase the watchdog limit (`watchdog.maxRetainedWalMb` in config) or speed up the initial copy (check for slow tables, especially those with STORED generated columns). |
 | `provision` fails with `capacity` error | The target region does not have capacity at the requested compute size. | Try a smaller compute size, or choose a different region. Check capacity before the migration window. |
@@ -1052,6 +1057,7 @@ src/
   mgmt.ts             Supabase Management API client
   steps/
     doctor.ts         automated readiness checklist (pre-migration)
+    doctor-target.ts  doctor's source-vs-target checks: lock-table capacity, locale/collation, CPU architecture
     bootstrap.ts      target pre-step: extensions + roles + schema (pg_dump/psql; confirm-gated)
     run.ts            autonomous pipeline runner (CI/Lambda entry point)
     preflight.ts      read-only gate checks
