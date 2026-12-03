@@ -17,6 +17,8 @@
  *  - Custom roles on md5 passwords must be moved to scram-sha-256.
  *  - ltree indexes may need a reindex (multibyte encoding / non-libc collation).
  *  - Non-built-in operator selectivity estimators now need superuser to (re)create.
+ *  - Carry-over warnings (SQL + checks in doctor-capacity.ts): collation REINDEX plan,
+ *    lock-table headroom, freeze debt, hot-standby parameters.
  */
 
 // ---------------------------------------------------------------------------
@@ -330,6 +332,10 @@ export function preUpgradeChecklist(provider: string): string[] {
     "Take a logical backup (pg_dump) for small DBs; for larger DBs confirm a recent backup + PITR",
     "Agree an off-peak maintenance window and communicate the estimated downtime up front",
     "Migrate custom roles off md5 passwords to scram-sha-256 BEFORE connecting post-upgrade",
+    "Plan REINDEX for indexes on libc/ICU-collated text columns (pg_upgrade reuses index files as-is); compare collation versions on the target",
+    "Raise max_locks_per_transaction on source AND target if relations reach 50% of the lock table (SQLSTATE 53200 during schema restore)",
+    "Run VACUUM (FREEZE) on the oldest tables if age(datfrozenxid)/mxid_age exceed the autovacuum limits (the debt carries over)",
+    "With physical replicas: recreate them after the upgrade; standby max_connections/max_worker_processes/max_wal_senders/max_prepared_transactions/max_locks_per_transaction must be >= primary",
     "Review Postgres + PostgREST release notes for breaking changes across the whole version jump",
     "Prune cron.job_run_details if pg_cron is installed (it is duplicated during the upgrade)",
     "Budget app-level validation time post-upgrade - planner changes can produce new slow queries",

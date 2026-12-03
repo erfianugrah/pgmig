@@ -2,6 +2,7 @@ import { classifyConn, type Db } from "../db.ts";
 import { log } from "../log.ts";
 import { SUPABASE_MANAGED_SCHEMAS } from "../steps/bootstrap.ts";
 import { EXTENSION_UPDATE_RISK } from "../steps/doctor.ts";
+import { capacityChecks } from "./doctor-capacity.ts";
 import {
   BASELINE_EXTENSIONS,
   CRON_HISTORY_SIZE_SQL,
@@ -104,6 +105,7 @@ export async function upgradeDoctor(db: Db, opts: UpgradeDoctorOpts): Promise<Up
   await blockerChecks(db, sink, isSupabase);
   await sizeAndEstimate(db, opts, sink);
   await postUpgradeSurfacing(db, opts.to, sink);
+  await capacityChecks(db, sink, { fromMajor, to: opts.to, sourceUrl: opts.sourceUrl });
 
   const provider = isSupabase ? "supabase" : classifyConn(opts.sourceUrl).provider;
   log.step("upgrade doctor: pre-upgrade checklist");

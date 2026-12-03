@@ -28,6 +28,14 @@ versions may carry behaviour changes.
   `--out-dir` is lost when verify runs in a `docker run --rm` container with no
   mounted volume; the summary stays in the container log. The README now says
   to mount `--out-dir`.
+- **`upgrade doctor` carry-over warnings** (warn only, never a blocker): a
+  collation record with a REINDEX plan (indexes whose key columns use a
+  libc/ICU collation other than C/POSIX, with sizes; `pg_upgrade` reuses index
+  files as-is), lock-table headroom (relations per database against
+  `max_locks_per_transaction x (max_connections + max_prepared_transactions)`,
+  warn at 50%), freeze debt (`age(datfrozenxid)` / `mxid_age(datminmxid)` past
+  the autovacuum limits, with the oldest tables) and the hot-standby parameters
+  when physical replicas stream from the source.
 
 ### Changed
 

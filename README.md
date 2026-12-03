@@ -460,6 +460,19 @@ SOURCE_DB_URL="postgresql://postgres:password@db.<ref>.supabase.co:5432/postgres
 - Logical replication slots (foreign slots that could hold WAL)
 - Roles using `md5` password encryption (may fail to connect after upgrade)
 - Estimated downtime based on database size
+- Warnings only, never a blocker (`src/upgrade/doctor-capacity.ts`):
+  - **Collation record + REINDEX plan** -- the database's `datcollate` / `datctype` / provider and recorded vs
+    actual collation version (PG15+), `pg_collation` objects with a stale version, and the indexes whose key
+    columns use a libc/ICU collation other than `C`/`POSIX` (biggest first, with sizes). `pg_upgrade` reuses
+    index files as-is, so after an upgrade onto a different libc/ICU these may need `REINDEX`
+  - **Lock-table headroom** -- relations per database (tables, indexes, toast, sequences/views) against
+    `max_locks_per_transaction x (max_connections + max_prepared_transactions)`; warns at >= 50% (SQLSTATE 53200
+    "out of shared memory" during the schema restore). Raise `max_locks_per_transaction` on source and target first
+  - **Freeze debt** -- `age(datfrozenxid)` / `mxid_age(datminmxid)` per database against `autovacuum_freeze_max_age`
+    / `autovacuum_multixact_freeze_max_age`, plus the oldest tables
+  - **Hot-standby parameters** -- when physical replicas stream from the source, the five settings standbys must
+    keep equal to or above the primary's (`max_connections`, `max_worker_processes`, `max_wal_senders`,
+    `max_prepared_transactions`, `max_locks_per_transaction`)
 
 **Expected output:**
 ```
@@ -1024,6 +1037,7 @@ src/
     translate.ts      MySQL->Postgres schema translation
   upgrade/
     doctor.ts         major-upgrade readiness audit
+    doctor-capacity.ts  collation/REINDEX plan, lock-table headroom, freeze debt, standby parameters
     capture.ts        dump roles + schema + data for upgrade lab
     lab.ts            Docker lab: time pg_upgrade N times
     verify.ts         prove upgraded cluster is data-identical
