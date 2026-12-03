@@ -307,15 +307,26 @@ async function extensionOperatorShapes(db: Db, s: CheckSink, isSupabase: boolean
  * function altered to STABLE whose body inlines to an immutable expression
  * restores clean ("after planning" inlines it). Operators count through their
  * implementing function.
+ *
+ * Where the function dependency hangs differs by version (measured 2026-12-03 on
+ * 13.23, 14.25, 15.20, 16.16 and 17.12 with a plpgsql function altered to STABLE under a
+ * stored generated column): on PG15+ it is a pg_depend row from the column's pg_attrdef
+ * (classid pg_attrdef, deptype 'n'); on PG13/14 it is a row from the COLUMN itself
+ * (classid pg_class, objid the table, objsubid the attnum, deptype 'a') and the pg_attrdef
+ * has none. Matching only the pg_attrdef shape returned no rows on a PG13/14 source and
+ * the doctor reported a clean "no stored generated column calls a non-immutable
+ * function" (work-pgmig#35), so both shapes are matched. DISTINCT keeps a column that
+ * carries both once.
  */
 export const GENERATED_NOT_IMMUTABLE_SQL = `
-SELECT n.nspname AS schema, c.relname AS "table", a.attname AS "column",
+SELECT DISTINCT n.nspname AS schema, c.relname AS "table", a.attname AS "column",
        p.oid::regprocedure::text AS func, p.provolatile AS volatility, l.lanname AS lang
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid
+JOIN pg_depend d ON (d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid)
+  OR (d.classid = 'pg_class'::regclass AND d.objid = a.attrelid AND d.objsubid = a.attnum)
 JOIN pg_proc p ON p.oid = CASE d.refclassid
     WHEN 'pg_proc'::regclass THEN d.refobjid
     WHEN 'pg_operator'::regclass THEN (SELECT oprcode::oid FROM pg_operator WHERE oid = d.refobjid)

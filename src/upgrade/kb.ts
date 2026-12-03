@@ -460,13 +460,25 @@ ORDER BY 1`;
 export const CRON_HISTORY_SIZE_SQL = `
 SELECT pg_total_relation_size(to_regclass('cron.job_run_details'))::bigint AS bytes`;
 
-/** ltree reindex check (multibyte encoding or non-libc collation provider). */
+/**
+ * ltree reindex check (multibyte encoding or non-libc collation provider).
+ *
+ * pg_database.datlocprovider exists from PG15 (release 15.0 notes: "Allow ICU
+ * collations to be set as the default for clusters and databases. Previously, only
+ * libc-based collations could be selected at the cluster and database levels"), so a
+ * PG13/14 source has no such column and the provider is libc by definition. The column
+ * is read through to_jsonb(d), which yields NULL for a key the row lacks, so one
+ * statement runs on every version without needing the server major (work-pgmig#35: the
+ * bare column raised 42703 on PG13/14 and crashed the whole doctor). The value is
+ * 'c' (libc), 'i' (icu) or, from PG17, 'b' (builtin).
+ */
 export const LTREE_REINDEX_NEEDED_SQL = `
-SELECT pg_encoding_to_char(encoding) AS encoding,
-       datlocprovider AS collation_provider,
-       (pg_encoding_max_length(encoding) > 1 OR datlocprovider <> 'c') AS reindex_required
-FROM pg_database
-WHERE datname = current_database()`;
+SELECT pg_encoding_to_char(d.encoding) AS encoding,
+       coalesce(to_jsonb(d)->>'datlocprovider', 'c') AS collation_provider,
+       (pg_encoding_max_length(d.encoding) > 1
+         OR coalesce(to_jsonb(d)->>'datlocprovider', 'c') <> 'c') AS reindex_required
+FROM pg_database d
+WHERE d.datname = current_database()`;
 
 export const LTREE_INDEXES_SQL = `
 SELECT schemaname, tablename, indexname

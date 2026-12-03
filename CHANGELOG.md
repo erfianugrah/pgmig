@@ -84,6 +84,19 @@ versions may carry behaviour changes.
 
 ### Fixed
 
+- **`upgrade doctor` and `upgrade capture` no longer crash on a PG13 or PG14
+  source** with `column "datlocprovider" does not exist`: the ltree reindex check
+  named a `pg_database` column that exists only from PG15, so the audit died at
+  "post-upgrade surfacing" before the collation, lock-table, freeze and standby
+  checks ran. It now reads the provider through `to_jsonb(pg_database)` (libc
+  where the column is absent: before 15 only libc could be a database default).
+  The stored-generated-column check also returned nothing on PG13/14, because
+  there the function dependency hangs off the column and not off its
+  `pg_attrdef` (PG15+); it now matches both, so a column over a function
+  altered to STABLE after creation is reported as the restore blocker it is
+  ("generation expression is not immutable", reproduced PG14 -> PG17). A
+  `TEST_PRE15_DB_URLS` live test runs the doctor, `upgrade verify` and the
+  integrity gate against real PG13/14 servers (PG15+ as control).
 - **`watch` no longer reads a subscription worker's pid as "connected".** When
   the source's network restrictions block the target, the worker keeps its pid
   while the source has no walsender on the slot and no rows arrive
