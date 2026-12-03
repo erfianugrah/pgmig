@@ -331,6 +331,18 @@ bun start watch         # polls until all tables srsubstate='r'; aborts if WAL b
 `replicate` is idempotent-ish: it skips objects that already exist. If you need to start
 over, run `bun start teardown` first.
 
+> **`replication.copyData: false` is refused.** The default (`true`) lets the subscription
+> copy a consistent snapshot, then stream from the slot's LSN. With `false` nothing is copied
+> and the stream starts at the slot `replicate` creates when it runs, so a target loaded
+> earlier (a clone, a restore, a dump) from a source that kept taking writes never receives
+> the commits between its load instant and the slot. `replicate` and `watch` report nothing
+> (every table goes to `r` at once); only `reconcile` shows the gap, and only for the columns
+> it hashes. `replicate` therefore stops before creating anything unless you add
+> `--confirm-target-aligned`, which asserts the target already equals the source and no commit
+> lands on the source before the slot exists. The one case that holds is the drained reverse
+> replication in section 12. For any other pre-loaded target keep `copyData: true`.
+> `doctor` warns when the config has `copyData: false`.
+
 > **A table stuck in copy with `sync_error_count` rising every two minutes.** On a Supabase
 > source the `postgres` role is capped by the 2 min global `statement_timeout`, and the
 > subscription CONNECTION is dialled by the target's tablesync worker, not pgmig's pools, so a
@@ -610,8 +622,15 @@ you repoint the app (9e). Use a second config with the roles swapped and **`copy
 ```bash
 # migrate.reverse.yaml: source.ref/target.ref swapped, distinct slot/publication/subscription
 # names, replication.copyData: false. SOURCE_DB_URL/TARGET_DB_URL swapped in a reverse .env.
-bun start -c migrate.reverse.yaml replicate    # target → source, streaming only (no copy)
+bun start -c migrate.reverse.yaml replicate --confirm-target-aligned   # target → source, streaming only (no copy)
 ```
+
+`--confirm-target-aligned` is required with `copyData: false` (section 8): you assert that
+the old source already equals the new target and that nothing is written to the new target
+before the reverse slot exists. That holds here only because writes are stopped (9a), lag is
+drained and `reconcile` passed (9c), and the app is not yet repointed (9e). Do not run it
+after the app has written to the target: the commits before the slot would never reach the
+old source. `replicate` cannot verify the assertion; the ordering is yours to keep.
 
 Now writes to the new target also flow back to the old source. If you must roll back inside
 the window: stop writes on the target, `bun start -c migrate.reverse.yaml cutover` (drain the
@@ -640,12 +659,12 @@ project becomes a cold standby.
 
 | Command | What it does |
 |---|---|
-| `bun start run [--through P] [--json] [--confirm-writes-stopped] [--max-lag-wait SEC] [--with-auth-data]` | autonomous pipeline (preflight->replicate->watch->reconcile[->cutover]); exit 0 iff the requested range passed. For CI/Lambda. |
+| `bun start run [--through P] [--json] [--confirm-writes-stopped] [--confirm-target-aligned] [--max-lag-wait SEC] [--with-auth-data]` | autonomous pipeline (preflight->replicate->watch->reconcile[->cutover]); exit 0 iff the requested range passed. For CI/Lambda. |
 | `bun start status [--json] [--require-synced]` | one-shot replication snapshot (sub state, srsubstate, slot active, WAL retained, lag) for a scheduled watcher |
 | `bun start doctor [--source-only]` | automated readiness checklist (connection shape, reachability, wal_level, replica identity, reconcile hashColumns vs live schema, cross-schema FK deps, target version/grant/extensions/schema-loaded, extension version mismatches, foreign replication slots, custom `pg_db_role_setting` GUC overrides) |
 | `bun start preflight` | read-only hard-gate checks; throws on failure |
 | `bun start bootstrap [--confirm] [--all-schemas] [--with-auth-data] [--out-dir P]` | prepare the TARGET: enable extensions + restore roles + schema from source (Supabase-aware role/schema filter); `--with-auth-data` also loads the auth-schema row data (FK pre-step); preview unless `--confirm` |
-| `bun start replicate` | publication + slot + subscription (starts initial copy); refuses service-owned tables and another target's in-flight initial copy |
+| `bun start replicate [--confirm-target-aligned]` | publication + slot + subscription (starts initial copy); refuses service-owned tables, another target's in-flight initial copy, and `copyData: false` unless `--confirm-target-aligned` asserts the target already equals the source (section 8) |
 | `bun start watch` | poll initial-sync state + WAL-bloat watchdog |
 | `bun start reconcile [--mode chunked|full] [--buckets N] [--max-examples N] [--out-dir P]` | checksum source vs target |
 | `bun start cutover [--max-lag-wait SEC] [--out-dir P] [--with-auth-data]` | drain lag to 0, resync owned sequences, (with `--with-auth-data`) empty and reload the target's auth rows in one transaction, drop subscription |

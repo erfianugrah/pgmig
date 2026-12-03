@@ -16,6 +16,7 @@ import {
   checkReplicationCapacity,
   subscribeGrantSQL,
 } from "./checks.ts";
+import { copyDataFalseWarning } from "./copy-data-guard.ts";
 import { checkTargetParity } from "./doctor-target.ts";
 import { checkSourceRestrictions, type NetDeps } from "./network-check.ts";
 
@@ -294,6 +295,11 @@ export async function doctor(
     await heterogeneousDoctor(cfg, secrets, opts, { ok, warn, fail });
     return summarize(r);
   }
+
+  // copy_data=false starts at a slot created at replicate time: a target loaded from a live
+  // source loses the commits in between (work-pgmig#34). Config-only, so it needs no connection.
+  const copyDataWarning = copyDataFalseWarning(cfg.replication.copyData);
+  if (copyDataWarning) warn(copyDataWarning);
 
   const src = classifyConn(secrets.SOURCE_DB_URL);
   const tgt = classifyConn(secrets.TARGET_DB_URL);

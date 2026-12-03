@@ -52,6 +52,8 @@ export interface RunOptions {
   reconcile?: { mode?: ReconcileMode; buckets?: number; maxExamples?: number };
   /** cutover phase: reload the target's Supabase auth rows from the source (dump in outDir). */
   withAuthData?: boolean;
+  /** replicate phase: assert the target already equals the source (needed for copyData: false). */
+  confirmTargetAligned?: boolean;
 }
 
 export async function run(
@@ -119,7 +121,9 @@ async function runPhase(
       }
       return preflight(source, target, cfg);
     case "replicate":
-      return engine.replicate(source, target, cfg, secrets);
+      return engine.replicate(source, target, cfg, secrets, {
+        confirmTargetAligned: opts.confirmTargetAligned,
+      });
     case "watch":
       return engine.watch(source, target, cfg);
     case "reconcile": {

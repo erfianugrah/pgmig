@@ -2,7 +2,7 @@ import type { Config, Secrets } from "../config.ts";
 import type { Db } from "../db.ts";
 import { cutover } from "../steps/cutover.ts";
 import { reconcile } from "../steps/reconcile.ts";
-import { replicate } from "../steps/replicate.ts";
+import { type ReplicateOpts, replicate } from "../steps/replicate.ts";
 import { teardown } from "../steps/teardown.ts";
 import { watch } from "../steps/watch.ts";
 import type { CutoverOpts, ReconcileOpts, ReplicationEngine } from "./types.ts";
@@ -20,8 +20,14 @@ import type { CutoverOpts, ReconcileOpts, ReplicationEngine } from "./types.ts";
 export class NativePgEngine implements ReplicationEngine {
   readonly kind = "native-pg" as const;
 
-  replicate(source: Db, target: Db, cfg: Config, secrets: Secrets): Promise<void> {
-    return replicate(source, target, cfg, secrets);
+  replicate(
+    source: Db,
+    target: Db,
+    cfg: Config,
+    secrets: Secrets,
+    opts?: ReplicateOpts,
+  ): Promise<void> {
+    return replicate(source, target, cfg, secrets, opts);
   }
 
   watch(source: Db, target: Db, cfg: Config): Promise<void> {

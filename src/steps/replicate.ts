@@ -2,6 +2,7 @@ import type { Config, Secrets } from "../config.ts";
 import type { Db } from "../db.ts";
 import { assertDirectReplicationConn, qi, sourceConnUrl, withNoStatementTimeout } from "../db.ts";
 import { log } from "../log.ts";
+import { copyDataFalseRefusal } from "./copy-data-guard.ts";
 
 // H-4: quote every identifier that comes from user config so names with hyphens,
 // uppercase letters, or reserved words don't produce invalid SQL.
@@ -63,6 +64,15 @@ export function syncSlotConflict(slots: { slot_name: string; active: boolean }[]
   );
 }
 
+export interface ReplicateOpts {
+  /**
+   * Operator's assertion (`--confirm-target-aligned`) that the target already equals the
+   * source and no commit lands on the source before the slot exists, which is what makes
+   * `replication.copyData: false` safe. Required whenever copyData is false.
+   */
+  confirmTargetAligned?: boolean;
+}
+
 /**
  * Stand up logical replication SOURCE -> TARGET using the native, Supabase-documented path:
  *   1. CREATE PUBLICATION (explicit table list - FOR ALL TABLES needs superuser)
@@ -70,15 +80,22 @@ export function syncSlotConflict(slots: { slot_name: string; active: boolean }[]
  *   3. CREATE SUBSCRIPTION on target with copy_data=true, create_slot=false
  *
  * Idempotent-ish: skips objects that already exist. Use teardown() to reset.
+ *
+ * `replication.copyData: false` is refused unless `opts.confirmTargetAligned` asserts the
+ * target already equals the source (see copy-data-guard.ts, work-pgmig#34).
  */
 export async function replicate(
   source: Db,
   target: Db,
   cfg: Config,
   secrets: Secrets,
+  opts: ReplicateOpts = {},
 ): Promise<void> {
-  log.step("replicate: publication + slot + subscription");
   const { publication, slot, subscription, tables, copyData } = cfg.replication;
+  // First, before any object is created: a refusal must leave both databases untouched.
+  const refusal = copyDataFalseRefusal(copyData, opts.confirmTargetAligned);
+  if (refusal) throw new Error(refusal);
+  log.step("replicate: publication + slot + subscription");
 
   // 0. service-owned tables never go in the publication on a Supabase-shaped source
   //    (supabase_admin exists on hosted and self-hosted Supabase alike).

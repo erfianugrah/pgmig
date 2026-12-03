@@ -63,7 +63,10 @@ const RAW: ProviderHintItem[] = [
     klass: "informed",
     guidance:
       "PlanetScale Postgres target: provision disk ≥150% of source size; after a manual " +
-      "schema import, create the subscription with copy_data=false (and resync sequences).",
+      "schema import, create the subscription with copy_data=false (and resync sequences). " +
+      "In pgmig, replication.copyData: false needs `replicate --confirm-target-aligned`: it " +
+      "starts at a slot created when replicate runs, so use it only when the target already " +
+      "equals the source with no commit landing before the slot exists.",
     provenance: {
       source: "https://planetscale.com/docs/postgres/imports/postgres-migrate-walstream",
       lastSynced: "2026-06-24",

@@ -374,8 +374,8 @@ adds, around it:
    the standby setup paused, and run the standby's first-write checks (sequences exact, a
    write and read of a canary row);
 5. print the repoint checklist (the other plan's section 9) and the fail-back option: reverse
-   replication with `copyData: false` (RUNBOOK section 12), valid only while the old source has
-   taken no writes since the drain.
+   replication with `copyData: false` and `--confirm-target-aligned` (RUNBOOK section 12, the
+   flag from work-pgmig#34), valid only while the old source has taken no writes since the drain.
 
 Disaster promote, `standby promote --source-lost`, when the source cannot be reached:
 

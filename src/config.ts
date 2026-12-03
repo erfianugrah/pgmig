@@ -82,7 +82,13 @@ export const ConfigSchema = z.object({
     subscription: Ident.default("region_migration_sub"),
     /** schema-qualified tables to publish. FOR ALL TABLES needs superuser — we always enumerate. */
     tables: z.array(QualifiedTable).min(1),
-    /** copy_data=true lets the subscription do a consistent initial copy. Keep true unless using pgcopydb. */
+    /**
+     * copy_data=true lets the subscription do a consistent initial copy. Keep true unless the
+     * target already equals the source (drained reverse replication, RUNBOOK section 12):
+     * false starts at the slot created when `replicate` runs, so a target loaded earlier from
+     * a live source loses the commits in between. `replicate` refuses false without
+     * `--confirm-target-aligned` (steps/copy-data-guard.ts, work-pgmig#34).
+     */
     copyData: z.boolean().default(true),
   }),
 

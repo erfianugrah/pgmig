@@ -2,6 +2,7 @@ import type { Config, Secrets } from "../config.ts";
 import type { Db } from "../db.ts";
 import type { AuthDataOpts } from "../steps/cutover.ts";
 import type { ReconcileMode } from "../steps/reconcile.ts";
+import type { ReplicateOpts } from "../steps/replicate.ts";
 
 /** Which data-plane implementation backs a migration. */
 export type EngineKind = "native-pg" | "debezium";
@@ -46,7 +47,13 @@ export interface CutoverOpts {
  */
 export interface ReplicationEngine {
   readonly kind: EngineKind;
-  replicate(source: Db, target: Db, cfg: Config, secrets: Secrets): Promise<void>;
+  replicate(
+    source: Db,
+    target: Db,
+    cfg: Config,
+    secrets: Secrets,
+    opts?: ReplicateOpts,
+  ): Promise<void>;
   watch(source: Db, target: Db, cfg: Config): Promise<void>;
   reconcile(source: Db, target: Db, cfg: Config, opts?: ReconcileOpts): Promise<boolean>;
   cutover(source: Db, target: Db, cfg: Config, opts: CutoverOpts): Promise<void>;

@@ -127,6 +127,11 @@ program
   .option("--through <phase>", `stop after: ${PHASES.join(" | ")}`, "reconcile")
   .option("--json", "emit NDJSON events on stdout (human logs → stderr)", false)
   .option("--confirm-writes-stopped", "required to allow --through cutover", false)
+  .option(
+    "--confirm-target-aligned",
+    "replicate phase with replication.copyData: false: assert the target already equals the source (drained reverse replication, RUNBOOK section 12); a clone or restore of a live source is NOT aligned",
+    false,
+  )
   .option("--max-lag-wait <sec>", "cutover lag-drain wait", "300")
   .option(
     "--with-auth-data",
@@ -146,6 +151,7 @@ program
         through,
         json: Boolean(o.json),
         confirmWritesStopped: Boolean(o.confirmWritesStopped),
+        confirmTargetAligned: Boolean(o.confirmTargetAligned),
         maxLagWaitSec: Number(o.maxLagWait),
         withAuthData: Boolean(o.withAuthData),
       });
@@ -226,9 +232,16 @@ program
 program
   .command("replicate")
   .description("create publication + slot + subscription (starts initial sync)")
-  .action(() =>
+  .option(
+    "--confirm-target-aligned",
+    "required with replication.copyData: false: assert the target already equals the source (drained reverse replication, RUNBOOK section 12); a clone or restore of a live source is NOT aligned",
+    false,
+  )
+  .action((o) =>
     withDb(({ source, target }, cfg) =>
-      engineFor(cfg).replicate(source, target, cfg, loadSecrets()),
+      engineFor(cfg).replicate(source, target, cfg, loadSecrets(), {
+        confirmTargetAligned: Boolean(o.confirmTargetAligned),
+      }),
     ),
   );
 

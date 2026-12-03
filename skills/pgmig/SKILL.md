@@ -72,7 +72,10 @@ preflight   read-only gate: versions, wal_level=logical, CREATE SUBSCRIPTION
 replicate   empty publication + ADD TABLE (never FOR ALL TABLES - needs
             superuser) + slot + subscription (copy_data=true -> consistent
             initial copy). Re-run issues ALTER SUBSCRIPTION ... REFRESH PUBLICATION
-            to pick up a newly-added table. Refuses auth/storage/realtime/
+            to pick up a newly-added table. Refuses copyData: false unless
+            --confirm-target-aligned (the slot is created at run time, so a clone
+            of a live source loses the commits in between; only the drained
+            reverse replication of RUNBOOK 12 is aligned). Refuses auth/storage/realtime/
             supabase_functions/supabase_migrations/vault tables on a Supabase
             source, and refuses while another subscription's pg_*_sync_* slot is
             on the source (concurrent targets collide, RR11). CREATE SUBSCRIPTION

@@ -55,7 +55,9 @@ Read for this document: `src/steps/replicate.ts`, `watch.ts`, `cutover.ts`, `tea
   `CREATE SUBSCRIPTION ... WITH (copy_data = <cfg.replication.copyData>, create_slot = false,
   slot_name = ...)`. It refuses service-owned schemas (`SERVICE_OWNED_SCHEMAS`) and another
   target's in-flight tablesync slots (`syncSlotConflict`).
-- `copyData: false` is accepted today. Combined with the slot being created at `replicate`
+- `copyData: false` was accepted until work-pgmig#34, which made `replicate` refuse it unless
+  `--confirm-target-aligned` asserts alignment (`src/steps/copy-data-guard.ts`); the paragraph
+  below is the hazard that change closes for the unseeded case. Combined with the slot being created at `replicate`
   time it is only safe when the target already equals the source at that exact instant. The
   reverse-replication recipe in RUNBOOK section 12 meets that condition because lag was drained
   first. A clone restored from a live source does not: every transaction between the clone's
@@ -338,14 +340,15 @@ Config:
 
 ```yaml
 replication:
-  copyData: false            # rejected unless seed is set, or --allow-unaligned-copy-false
+  copyData: false            # rejected unless seed is set, or --confirm-target-aligned (shipped, work-pgmig#34)
   seed:
     mode: quiet-window       # quiet-window | known-lsn
     startLsn: "0/0"          # known-lsn only, operator supplied (U4)
     stateFile: ledger/seed.json
 ```
 
-`replicate` with `copyData: false` and no `seed` block fails with the section 5.1 explanation.
+`replicate` with `copyData: false` and no `seed` block fails with the section 5.1 explanation
+(today: the work-pgmig#34 refusal, which a `seed` block will replace as the way past it).
 `run` keeps its phases; a `seed` phase is added only after the lab (section 11) passes, because
 `run` is the unattended path.
 

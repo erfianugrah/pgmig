@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import { ConfigSchema, SecretsSchema } from "../src/config.ts";
 import { classifyConn } from "../src/db.ts";
 import {
   checkAccessToken,
   diffExtensionVersions,
   diffHashColumns,
+  doctor,
   extensionRiskNote,
   externalDepDumpCommand,
   externalDeps,
@@ -426,4 +428,29 @@ describe("parsePgMajor", () => {
   test("unparseable garbage -> null", () => {
     expect(parsePgMajor("not-a-version")).toBeNull();
   });
+});
+
+// work-pgmig#34: a config with copyData: false draws a doctor warning (the hazard is in the
+// config, so it shows before any connection). The source is a closed local port, so doctor
+// reports it unreachable at once; the only difference between the two runs is the config.
+describe("doctor: copyData false warning", () => {
+  const secrets = SecretsSchema.parse({
+    SOURCE_DB_URL: "postgresql://u:p@127.0.0.1:1/db",
+    TARGET_DB_URL: "postgresql://u:p@127.0.0.1:2/db",
+  });
+  const cfgFor = (copyData: boolean) =>
+    ConfigSchema.parse({
+      source: { ref: "a".repeat(20) },
+      target: { ref: "b".repeat(20) },
+      replication: { tables: ["public.t"], copyData },
+      reconcile: { tables: [{ name: "public.t" }] },
+      watchdog: { maxRetainedWalMb: 1000, pollIntervalSec: 1, syncTimeoutMin: 1 },
+    });
+
+  test("copyData false adds exactly one warning; copyData true adds none", async () => {
+    const withCopy = await doctor(cfgFor(true), secrets, { sourceOnly: true });
+    const without = await doctor(cfgFor(false), secrets, { sourceOnly: true });
+    expect(without.warn).toBe(withCopy.warn + 1);
+    expect(without.fail).toBe(withCopy.fail);
+  }, 30_000);
 });

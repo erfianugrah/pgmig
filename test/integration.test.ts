@@ -234,6 +234,75 @@ d("live replication + reconciliation", () => {
     }
   }, 60_000);
 
+  // work-pgmig#34: copyData: false starts at a slot created when replicate runs.
+  const falseCfg = ConfigSchema.parse({
+    ...cfg,
+    replication: { ...cfg.replication, copyData: false },
+  });
+  const countOn = async (db: Db) =>
+    Number((await db.unsafe(`SELECT count(*)::int AS n FROM ${TABLE}`))[0]?.n);
+  /** Seed the source, then give the target a byte-identical copy (a clone of the source). */
+  async function seedAndClone(rows: number): Promise<void> {
+    await teardown(source, target, falseCfg);
+    await createSchema(source);
+    await createSchema(target);
+    await source.unsafe(
+      `INSERT INTO ${TABLE} (content, n) SELECT 'row ' || g, g FROM generate_series(1, $1) g`,
+      [rows],
+    );
+    const copy = await source.unsafe(`SELECT id, seq_id, seq_id2, content, n FROM ${TABLE}`);
+    for (const r of copy)
+      await target.unsafe(
+        `INSERT INTO ${TABLE} (id, seq_id, seq_id2, content, n) VALUES ($1, $2, $3, $4, $5)`,
+        [r.id, r.seq_id, r.seq_id2, r.content, r.n],
+      );
+  }
+  async function waitForCount(db: Db, want: number): Promise<number> {
+    let n = 0;
+    for (let i = 0; i < 30 && n < want; i++) {
+      n = await countOn(db);
+      if (n < want) await new Promise((res) => setTimeout(res, 500));
+    }
+    return n;
+  }
+
+  test("replicate refuses copyData false without the assertion and creates nothing", async () => {
+    await seedAndClone(20);
+    await expect(replicate(source, target, falseCfg, secrets)).rejects.toThrow(
+      /replication\.copyData is false.*--confirm-target-aligned/s,
+    );
+    const [pub] =
+      await source`SELECT 1 FROM pg_publication WHERE pubname = ${cfg.replication.publication}`;
+    const [slot] =
+      await source`SELECT 1 FROM pg_replication_slots WHERE slot_name = ${cfg.replication.slot}`;
+    const [sub] =
+      await target`SELECT 1 FROM pg_subscription WHERE subname = ${cfg.replication.subscription}`;
+    expect([pub, slot, sub]).toEqual([undefined, undefined, undefined]);
+  }, 60_000);
+
+  test("copyData false on an aligned target streams new commits and reconciles (RUNBOOK 12 shape)", async () => {
+    await seedAndClone(20);
+    await replicate(source, target, falseCfg, secrets, { confirmTargetAligned: true });
+    await watch(source, target, falseCfg); // no initial copy: every table is 'r' at once
+    await source.unsafe(`INSERT INTO ${TABLE} (content, n) VALUES ('after slot', 21)`);
+    expect(await waitForCount(target, 21)).toBe(21);
+    expect(await reconcile(source, target, falseCfg)).toBe(true);
+    await teardown(source, target, falseCfg);
+  }, 60_000);
+
+  test("copyData false on a clone of a live source loses the commit made after the clone (the hazard)", async () => {
+    await seedAndClone(20);
+    // The source keeps taking writes after the clone instant and before the slot exists.
+    await source.unsafe(`INSERT INTO ${TABLE} (content, n) VALUES ('gap commit', 99)`);
+    await replicate(source, target, falseCfg, secrets, { confirmTargetAligned: true });
+    await watch(source, target, falseCfg); // reports nothing wrong
+    await source.unsafe(`INSERT INTO ${TABLE} (content, n) VALUES ('after slot', 100)`);
+    expect(await waitForCount(target, 21)).toBe(21); // 20 cloned + 'after slot'
+    expect(await countOn(source)).toBe(22); // the gap commit never reached the target
+    expect(await reconcile(source, target, falseCfg)).toBe(false); // only reconcile shows it
+    await teardown(source, target, falseCfg);
+  }, 60_000);
+
   test("replicate refuses service-owned tables on a Supabase-shaped source", async () => {
     const authCfg = ConfigSchema.parse({
       ...cfg,

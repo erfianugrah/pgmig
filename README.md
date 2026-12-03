@@ -183,6 +183,8 @@ tables:
 #   publication: pgmig_pub
 #   slot: pgmig_slot
 #   subscription: pgmig_sub
+#   copyData: true            # default. false is refused by `replicate` unless you pass
+#                             # --confirm-target-aligned (see Step 2: a clone of a live source loses commits)
 
 # Optional: only if you want to copy non-database config
 # configSync:
@@ -265,6 +267,16 @@ bun start replicate
 **What it does:** Creates a publication (what to replicate) on the source, a replication slot
 (where to read WAL from) on the source, and a subscription (where to apply the data) on the
 target. This starts the initial copy of all existing data.
+
+**`replication.copyData` (default `true`).** `true` has the subscription copy a consistent
+snapshot and then stream from the slot's position. `false` copies nothing and streams from
+the slot that `replicate` creates when it runs, so a target that was cloned, restored or
+dumped from a source that kept taking writes never gets the commits between its load and the
+slot; `replicate` and `watch` show no error, only `reconcile` does. `replicate` therefore
+refuses `copyData: false` before creating anything unless you pass `--confirm-target-aligned`,
+which asserts the target already equals the source and no commit lands before the slot exists.
+The one case where that holds is the drained reverse replication in RUNBOOK section 12.
+`doctor` warns when the config has `copyData: false`.
 
 ### Step 3: Watch the initial sync
 
@@ -636,6 +648,8 @@ bun start bootstrap --confirm
 
 ```bash
 # Create publication + slot + subscription on target. Starts the initial copy.
+# Refuses replication.copyData: false unless --confirm-target-aligned asserts that the
+# target already equals the source (drained reverse replication, RUNBOOK section 12).
 bun start replicate
 ```
 
@@ -732,6 +746,7 @@ bun start translate --out-dir ledger
 # --through <phase>: stop after this phase (preflight | replicate | watch | reconcile | cutover)
 # --json: emit NDJSON events on stdout (human logs to stderr)
 # --confirm-writes-stopped: required to allow --through cutover
+# --confirm-target-aligned: replicate phase with replication.copyData: false (see Step 2)
 # --max-lag-wait <sec>: cutover lag-drain wait (default: 300)
 bun start run --through reconcile --json
 ```
@@ -932,6 +947,7 @@ bun start rehearse writer --ledger ledger/written_ids.log
 | `doctor` reports `NOT READY` -- cannot reach direct host | Your machine has no IPv6 route to the direct host, and the project does not have the IPv4 add-on. | Run from an IPv6-capable host (Option A) or enable the IPv4 add-on in the dashboard (Option B, ~$6/mo). |
 | Users can't sign in on the target after cutover, or rows reference users the target doesn't have | Auth rows never reached the target, or a `bootstrap --with-auth-data` snapshot missed everything Auth wrote afterwards. Logical replication does not carry `auth` (`replicate` refuses it). | Re-run the auth reload inside a write stop: `bun start cutover --with-auth-data` while the subscription still exists; after it is dropped, dump `auth` with `supabase db dump --data-only --schema auth -x auth.schema_migrations` and restore it with `session_replication_role = replica`. |
 | `replicate` refuses with `the source holds initial-copy slots from another subscription` | Another target's initial copy is still running against this source (or left a stale slot). Two targets copying at once can collide on the slot name and one stops streaming without an error. | Wait until the other target shows every table `r`, then re-run. If no other target exists, check the named slot stays inactive and drop it on the source with `SELECT pg_drop_replication_slot('<slot>');`. |
+| `replicate` refuses with `replication.copyData is false` | The config has `copyData: false`, which copies nothing and starts at a slot created when `replicate` runs; a target loaded earlier from a live source misses the commits in between, and only `reconcile` would show it. | If the target is a clone, restore or dump of a source that kept taking writes, set `copyData: true`. Only for a target that already equals the source with no commit landing before the slot exists (drained reverse replication, RUNBOOK section 12), re-run with `--confirm-target-aligned`. |
 | `replicate` refuses with `service-owned tables` | `replication.tables` lists `auth`, `storage`, `realtime`, `supabase_functions`, `supabase_migrations` or `vault` tables. | Remove them; auth rows move with `cutover --with-auth-data`, Storage objects with `bun start storage`. |
 | `CREATE SUBSCRIPTION` hangs until a statement timeout | The source has network restrictions that do not allow the target's outbound address. | Run `doctor`: it checks the target's IPv6 address against the source's allow list and prints the `supabase network-restrictions update ... --append` command (with the IPv4 add-on on the source, it prints how to read the target's IPv4 address instead). |
 | `watch` shows a table stuck in copy with `sync_error_count` rising, and the target logs `could not receive data from WAL stream: ERROR: canceling statement due to statement timeout` every 2 minutes | On a Supabase source the `postgres` role is capped by the 2 min global `statement_timeout` (supabase.com/docs/guides/database/postgres/timeouts). The subscription CONNECTION is dialled by the target's tablesync worker, so the timeout cancels any initial COPY longer than two minutes and the table restarts forever (live run 2026-11-09, 4M rows, 16 restarts). | Fixed in ae33443: `replicate` adds `options=-c statement_timeout=0` to the subscription CONNECTION unless one is set. On an older pgmig, put `?options=-c%20statement_timeout%3D0` on `SOURCE_REPLICATION_URL`. |

@@ -12,7 +12,7 @@ replication:
   publication: region_migration
   slot: region_migration_slot
   subscription: region_migration_sub
-  copyData: true # let the subscription do the consistent initial copy
+  copyData: true # let the subscription do the consistent initial copy; false is refused unless `replicate --confirm-target-aligned` (target already equals source, RUNBOOK section 12)
   tables: # FOR ALL TABLES needs superuser — always enumerate
     - public.documents
     - public.aliases

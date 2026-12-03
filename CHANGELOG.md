@@ -51,6 +51,17 @@ versions may carry behaviour changes.
 
 ### Changed
 
+- **`replicate` refuses `replication.copyData: false` unless you pass
+  `--confirm-target-aligned`** (also `run --confirm-target-aligned`). copy_data=false
+  copies nothing and starts at the slot created when `replicate` runs, so a target
+  that was cloned, restored or dumped from a source that kept taking writes never
+  receives the commits between its load and the slot, and `replicate` and `watch`
+  report nothing (only `reconcile` shows the gap). The flag asserts the target
+  already equals the source with no commit landing before the slot exists, the
+  drained reverse replication of RUNBOOK section 12, whose recipe now passes it.
+  The refusal fires before any publication, slot or subscription is created. The
+  default `copyData: true` path is unchanged. `doctor` warns on `copyData: false`.
+  (work-pgmig#34)
 - **`upgrade capture` runs `upgrade doctor` first.** The doctor audit of the
   source (extensions, `reg*` columns, logical slots, md5 roles) runs after the
   size guard and before the dump; a hard blocker stops the capture. New
@@ -97,6 +108,12 @@ versions may carry behaviour changes.
   ("generation expression is not immutable", reproduced PG14 -> PG17). A
   `TEST_PRE15_DB_URLS` live test runs the doctor, `upgrade verify` and the
   integrity gate against real PG13/14 servers (PG15+ as control).
+- **`replication.copyData: false` no longer loses commits silently.** A target
+  restored or cloned from a live source and then attached with copy_data=false
+  missed every transaction committed between the clone instant and the slot's
+  creation, with no error from `replicate` or `watch` (live Postgres 16 test:
+  the commit made after the clone never arrived and only `reconcile` failed).
+  See Changed for the refusal and the `--confirm-target-aligned` assertion.
 - **`watch` no longer reads a subscription worker's pid as "connected".** When
   the source's network restrictions block the target, the worker keeps its pid
   while the source has no walsender on the slot and no rows arrive

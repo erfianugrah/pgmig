@@ -58,9 +58,14 @@ describe("NativePgEngine", () => {
     expect(engine.kind).toBe("native-pg");
   });
 
-  test("replicate delegates with (source, target, cfg, secrets)", async () => {
+  test("replicate delegates with (source, target, cfg, secrets) and no opts by default", async () => {
     await engine.replicate(src, tgt, cfg, secrets);
-    expect(calls.replicate).toEqual([src, tgt, cfg, secrets]);
+    expect(calls.replicate).toEqual([src, tgt, cfg, secrets, undefined]);
+  });
+
+  test("replicate forwards confirmTargetAligned (work-pgmig#34)", async () => {
+    await engine.replicate(src, tgt, cfg, secrets, { confirmTargetAligned: true });
+    expect(calls.replicate).toEqual([src, tgt, cfg, secrets, { confirmTargetAligned: true }]);
   });
 
   test("watch delegates with (source, target, cfg)", async () => {
