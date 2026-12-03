@@ -42,6 +42,27 @@ export const DEPRECATED_EXTENSIONS_BY_MAJOR: Record<number, Record<string, strin
   },
 };
 
+/**
+ * Extensions present on the source whose availability on a target major depends
+ * on the provider's build, which the source cannot show: warn, never fail.
+ * pgroonga: upstream news (https://pgroonga.github.io/news/) lists "Added
+ * support for PostgreSQL 17" under 3.2.4 (2024-10-03); no incompatibility with
+ * 17 was found, so the note is "check", not "drop".
+ */
+export const CHECK_PROVIDER_SUPPORT_BY_MAJOR: Record<
+  number,
+  Record<string, { minVersion: string; note: string }>
+> = {
+  17: {
+    pgroonga: {
+      minVersion: "3.2.4",
+      note:
+        "upstream added PG17 support in PGroonga 3.2.4 (2024-10-03); whether this provider " +
+        "ships a PG17 build was not verified",
+    },
+  },
+};
+
 export interface ExtensionHit {
   extname: string;
   note: string;

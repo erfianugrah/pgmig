@@ -459,6 +459,13 @@ SOURCE_DB_URL="postgresql://postgres:password@db.<ref>.supabase.co:5432/postgres
 - `reg*` columns referencing system OIDs
 - Logical replication slots (foreign slots that could hold WAL)
 - Roles using `md5` password encryption (may fail to connect after upgrade)
+- Schema shapes that fail (or silently change) in the restore step of `pg_upgrade`: comparisons of
+  extension types (ltree, hstore, citext, ...) written as `IS [NOT] DISTINCT FROM`, `NULLIF` or a simple
+  `CASE x WHEN` in trigger `WHEN` clauses, defaults, generated columns, checks, index expressions and
+  predicates, RLS policies and views (the restore runs with an empty `search_path`); stored generated
+  columns that call a function no longer `IMMUTABLE`; C functions bound to a version-pinned library file
+  such as `$libdir/<name>-2.7`; logged sequences owned by unlogged tables
+- Extensions whose support on the target depends on the provider's build (pgroonga on PG17)
 - Estimated downtime based on database size
 - Warnings only, never a blocker (`src/upgrade/doctor-capacity.ts`):
   - **Collation record + REINDEX plan** -- the database's `datcollate` / `datctype` / provider and recorded vs
@@ -900,6 +907,7 @@ bun start rehearse writer --ledger ledger/written_ids.log
 | `watch` shows a table stuck in copy with `sync_error_count` rising, and the target logs `could not receive data from WAL stream: ERROR: canceling statement due to statement timeout` every 2 minutes | On a Supabase source the `postgres` role is capped by the 2 min global `statement_timeout` (supabase.com/docs/guides/database/postgres/timeouts). The subscription CONNECTION is dialled by the target's tablesync worker, so the timeout cancels any initial COPY longer than two minutes and the table restarts forever (live run 2026-11-09, 4M rows, 16 restarts). | Fixed in ae33443: `replicate` adds `options=-c statement_timeout=0` to the subscription CONNECTION unless one is set. On an older pgmig, put `?options=-c%20statement_timeout%3D0` on `SOURCE_REPLICATION_URL`. |
 | After cutover, a custom login role cannot connect to the target | Database roles are dumped without passwords (`pg_dumpall --roles-only --no-role-passwords`). The role exists on the target but has no password. | Reset the password on the target: `ALTER ROLE <name> WITH PASSWORD '<new-password>';` |
 | `upgrade doctor` warns about roles using `md5` passwords | The source uses `md5` password encryption, which is deprecated (or removed) on the target major version. After upgrade, these roles cannot authenticate. | Change each role to use `scram-sha-256`: `ALTER ROLE <name> WITH PASSWORD '<password>';` (this automatically upgrades to scram-sha-256). |
+| `upgrade doctor` fails on `operator does not exist: public.ltree = public.ltree` (or hstore, ...) | pg_dump saves `search_path = ''` and writes `IS DISTINCT FROM`, `NULLIF` and simple `CASE` without an operator name, so the restore finds only `pg_catalog` operators. citext restores without error but compares as text. | Cast both sides to text, or write the comparison with a qualified operator (`a OPERATOR(public.=) b`), then recreate the trigger, constraint, index, policy or view before the upgrade. |
 | `doctor` reports extension version mismatch between source and target | An extension is installed on both sides but at different versions. The target may have a newer version that is not backward-compatible. | Update the extension on the target: `ALTER EXTENSION <name> UPDATE TO '<version>';` or match the source version. |
 | `watch` aborts: `WAL watchdog: retained WAL exceeds limit` | The replication slot is retaining too much WAL on the source, filling up disk space. The watchdog aborts to prevent the source from running out of disk. | Either increase the watchdog limit (`watchdog.maxRetainedWalMb` in config) or speed up the initial copy (check for slow tables, especially those with STORED generated columns). |
 | `provision` fails with `capacity` error | The target region does not have capacity at the requested compute size. | Try a smaller compute size, or choose a different region. Check capacity before the migration window. |
@@ -1038,6 +1046,7 @@ src/
   upgrade/
     doctor.ts         major-upgrade readiness audit
     doctor-capacity.ts  collation/REINDEX plan, lock-table headroom, freeze debt, standby parameters
+    doctor-schema.ts  schema-shape restore blockers for the upgrade doctor
     capture.ts        dump roles + schema + data for upgrade lab
     lab.ts            Docker lab: time pg_upgrade N times
     verify.ts         prove upgraded cluster is data-identical
