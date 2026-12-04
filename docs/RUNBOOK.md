@@ -155,7 +155,7 @@ docker compose -f docker-compose.test.yml run --rm \
   sh -c 'bun install --frozen-lockfile && bun run test/scale.harness.ts'
 
 # NEGATIVE — freeze apply + bloat source WAL. EXPECT: `watch` aborts via the WAL watchdog
-# ("slot retains NN MB > 8 MB limit"); harness exits 0 only because the gate fired.
+# ("slot retains NNMB > 8MB limit"); harness exits 0 only because the gate fired.
 docker compose -f docker-compose.test.yml run --rm \
   -e ROWS=1000 -e WATCHDOG_FIRE=1 -e WATCHDOG_MB=8 runner \
   sh -c 'bun install --frozen-lockfile && bun run test/scale.harness.ts'
@@ -353,7 +353,7 @@ over, run `bun start teardown` first.
 > replication in section 12. For any other pre-loaded target keep `copyData: true`.
 > `doctor` warns when the config has `copyData: false`.
 
-> **A table stuck in copy with `sync_error_count` rising every two minutes.** On a Supabase
+> **A table stuck in copy, with `watch` warning that the table-sync error count rises every two minutes.** On a Supabase
 > source the `postgres` role is capped by the 2 min global `statement_timeout`, and the
 > subscription CONNECTION is dialled by the target's tablesync worker, not pgmig's pools, so a
 > table whose initial COPY outlasts two minutes is cancelled (`could not receive data from WAL
@@ -399,7 +399,7 @@ observability stack owns the **app-tier** gates (right). Abort if either trips.
 |---|---|---|
 | Initial copy (`watch`) | WAL retained MB < `watchdog.maxRetainedWalMb`; slot `active`; `wal_status` stays `reserved`/`extended` (not `lost`); `apply_error_count`/`sync_error_count` (PG19: `sync_table_error_count`) flat; `watchdog.maxRetainedWalMb` below the source's `max_slot_wal_keep_size` (doctor warns) | source DB CPU / disk IOPS / disk latency headroom; source not approaching connection saturation |
 | Verify (`reconcile` 9b) | `RECONCILE PASSED` (zero mismatched buckets, ledger clean) | - |
-| Lag drain + drop subscription (`cutover` 9c) | lag -> 0 within `--max-lag-wait`; quiesce check reports source WAL **quiescent** (no active write backends) | app confirmed in read-only / down; no client write retries hitting the source |
+| Lag drain + drop subscription (`cutover` 9c) | lag -> 0 within `--max-lag-wait`; quiesce check reports source WAL **quiescent** (`pg_current_wal_lsn()` unchanged across 1.5 s; active write backends are listed only when it is not) | app confirmed in read-only / down; no client write retries hitting the source |
 | Post-repoint (9e) | sequences resynced (cutover log shows each `setval`) | target p95/p99 latency within X% of source baseline; 5xx < Y; connection pool not spiking from retry storms |
 
 **Hard abort thresholds (define concrete numbers from your baselines):**

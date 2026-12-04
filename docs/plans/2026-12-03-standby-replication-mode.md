@@ -1,6 +1,9 @@
 # Standby replication mode: steady-state logical replication out of a Supabase project
 
-Status: DESIGN. Nothing in this document is implemented. Written 2026-12-03 against the
+Status: DESIGN. Nothing in this document is implemented, except that `doctor` now reads the source's
+`max_slot_wal_keep_size` and warns when the watchdog limit is at or above it, and `watch` reads the
+subscription-stats column that exists on each major (work-pgmig#36, 93275d8; U9 verified on PG 15-19
+containers: `sync_error_count` on 15-18, `sync_table_error_count` on 19). Written 2026-12-03 against the
 pgmig tree at 73e345f. Facts carry a source tag; steps that depend on platform behaviour nobody
 has measured carry a `U<n>` tag and are collected in "Unverified assumptions". The PostgreSQL
 documentation mirror used is the PG 19 "current" tree; Supabase runs PG 15 and 17, so version

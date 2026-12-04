@@ -42,7 +42,8 @@ import {
  *
  * simplify: a source dumped with `--all-schemas` also locks the managed schemas' tables (about a
  * hundred on a Supabase source); partitions outside the dumped schemas and, for a pg_dump 15
- * client, the per-view locks are not counted.
+ * client, the per-view locks are not counted. If a dump fails with 53200 on a source doctor passed,
+ * count those too (work-pgmig#41).
  */
 
 /** System-catalog relation locks pg_dump 15-18 holds for its own queries (measured, see above). */

@@ -1,6 +1,8 @@
 # Moving a project through a new project: seeded replication, Storage copy, CDC handover
 
-Status: DESIGN. Nothing in this document is implemented. Written 2026-12-03 against the
+Status: DESIGN. Nothing in this document is implemented, except the `doctor` read of
+`max_slot_wal_keep_size` against the watchdog limit (work-pgmig#36, 93275d8; the paid-plan default,
+U7, is still unverified, and the watchdog default is work-pgmig#38). Written 2026-12-03 against the
 pgmig tree at 73e345f. Every fact is tagged with where it came from; every step that
 depends on platform behaviour nobody has measured carries a `U<n>` tag and is collected
 in "Unverified assumptions" at the end. Postgres facts were checked against the PostgreSQL
