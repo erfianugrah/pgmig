@@ -1,7 +1,7 @@
 import type { Config } from "../config.ts";
 import type { Db } from "../db.ts";
 import { log } from "../log.ts";
-import { announceSlotCap } from "./slot-retention.ts";
+import { announceSlotCap, watchdogOrigin } from "./slot-retention.ts";
 import { createErrorCounterReader } from "./subscription-stats.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -20,7 +20,7 @@ class FatalWatchError extends Error {}
 export async function watch(source: Db, target: Db, cfg: Config): Promise<void> {
   log.step("watch: initial sync + WAL watchdog");
   const { slot, publication, subscription } = cfg.replication;
-  const { maxRetainedWalMb, pollIntervalSec, syncTimeoutMin } = cfg.watchdog;
+  const { pollIntervalSec, syncTimeoutMin } = cfg.watchdog;
   const deadline = Date.now() + syncTimeoutMin * 60_000;
 
   // Baseline the subscription's error counters so we can detect a worker that is
@@ -32,8 +32,10 @@ export async function watch(source: Db, target: Db, cfg: Config): Promise<void> 
   let workerWithoutWalsender = 0;
 
   // The source's slot-retention cap, once: past it Postgres drops the slot, and a watchdog limit
-  // at or above it never fires first (work-pgmig#36).
-  await announceSlotCap(source, maxRetainedWalMb);
+  // at or above it never fires first (work-pgmig#36). Unless the user set watchdog.maxRetainedWalMb
+  // the limit is derived from that cap (75%), so it fires first by construction (work-pgmig#38).
+  const limit = await announceSlotCap(source, cfg.watchdog.maxRetainedWalMb);
+  const maxRetainedWalMb = limit.mb;
   const errorCounters = createErrorCounterReader(target, subscription);
 
   // Expected copy volume (heap+toast of published tables on the source) so the
@@ -175,7 +177,8 @@ export async function watch(source: Db, target: Db, cfg: Config): Promise<void> 
 
       if (retainedMb > maxRetainedWalMb) {
         throw new FatalWatchError(
-          `WAL watchdog: slot retains ${retainedMb.toFixed(0)}MB > ${maxRetainedWalMb}MB limit. ` +
+          `WAL watchdog: slot retains ${retainedMb.toFixed(0)}MB > ${maxRetainedWalMb}MB limit ` +
+            `(${watchdogOrigin(limit.source)}). ` +
             "Subscriber is too slow or stalled — the source disk is at risk. Investigate before continuing.",
         );
       }

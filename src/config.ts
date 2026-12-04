@@ -71,6 +71,10 @@ export const SourceSchema = z.preprocess(
   z.discriminatedUnion("engine", [PostgresSourceSchema, MySqlSourceSchema, SqlServerSourceSchema]),
 );
 
+/** The watchdog limit when `watchdog.maxRetainedWalMb` is unset and the source has no finite
+ *  `max_slot_wal_keep_size` to derive one from (-1 = unlimited, unreadable, or PG < 13). */
+export const DEFAULT_MAX_RETAINED_WAL_MB = 2048;
+
 export const ConfigSchema = z.object({
   source: SourceSchema,
   /** Supabase project ref of the TARGET project (always Supabase/PG — for the Management API). */
@@ -102,8 +106,14 @@ export const ConfigSchema = z.object({
   }),
 
   watchdog: z.object({
-    /** Abort the watch if the source retains more than this much WAL for the slot. */
-    maxRetainedWalMb: z.number().int().positive().default(2048),
+    /**
+     * Abort the watch if the source retains more than this much WAL for the slot. Left unset (the
+     * default), the limit is 75% of the source's live `max_slot_wal_keep_size` when that is
+     * finite, else DEFAULT_MAX_RETAINED_WAL_MB; an explicit value always wins and is only
+     * warned about when it sits at or above the cap (steps/slot-retention.ts, work-pgmig#38).
+     * No schema default on purpose: a default would make "unset" and "set to 2048" the same.
+     */
+    maxRetainedWalMb: z.number().int().positive().optional(),
     pollIntervalSec: z.number().int().positive().default(5),
     /** Max minutes to wait for initial sync to reach 'r' before giving up. */
     syncTimeoutMin: z.number().int().positive().default(240),

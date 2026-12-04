@@ -238,7 +238,8 @@ describe("upgrade verify synthetic config", () => {
     expect(cfg.source.engine).toBe("postgres");
     expect(cfg.reconcile.tables[0]?.name).toBe("public.documents");
     expect(cfg.replication.copyData).toBe(true);
-    expect(cfg.watchdog.maxRetainedWalMb).toBeGreaterThan(0);
+    // maxRetainedWalMb stays unset on purpose: the watchdog resolves it at run time (work-pgmig#38).
+    expect(cfg.watchdog.pollIntervalSec).toBeGreaterThan(0);
   });
 });
 

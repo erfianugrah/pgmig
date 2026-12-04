@@ -2,11 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { ConfigSchema } from "../src/config.ts";
 import type { Db } from "../src/db.ts";
 import {
+  announceSlotCap,
   checkSlotRetention,
   formatDuration,
+  idleTimeoutVerdict,
   measureWalRate,
+  parseIdleSlotTimeout,
   parseSlotCap,
   pickWalRate,
+  readIdleSlotTimeout,
+  resolveWatchdogLimit,
   retentionVerdict,
   secondsUntil,
   suggestWatchdogMb,
@@ -125,6 +130,199 @@ describe("suggestWatchdogMb", () => {
   });
 });
 
+describe("resolveWatchdogLimit - explicit setting, else derived from the live cap (work-pgmig#38)", () => {
+  test("unset with a 512 MB cap derives 75% of it", () => {
+    expect(resolveWatchdogLimit(undefined, { kind: "limited", mb: 512 })).toEqual({
+      mb: 384,
+      source: "derived",
+    });
+  });
+
+  test("the derivation is suggestWatchdogMb, the value doctor suggests", () => {
+    for (const mb of [1, 100, 512, 4096, 10_000]) {
+      expect(resolveWatchdogLimit(undefined, { kind: "limited", mb }).mb).toBe(
+        suggestWatchdogMb(mb),
+      );
+    }
+  });
+
+  test("unset with an unlimited cap keeps the 2048 MB default", () => {
+    expect(resolveWatchdogLimit(undefined, { kind: "unlimited" })).toEqual({
+      mb: 2048,
+      source: "default",
+    });
+  });
+
+  test("unset with an unreadable cap (null) keeps the 2048 MB default", () => {
+    expect(resolveWatchdogLimit(undefined, null)).toEqual({ mb: 2048, source: "default" });
+  });
+
+  test("unset on a source without the parameter (PG < 13) keeps the default", () => {
+    expect(resolveWatchdogLimit(undefined, { kind: "absent" })).toEqual({
+      mb: 2048,
+      source: "default",
+    });
+  });
+
+  test("an explicit setting wins over a lower cap, and the verdict warns about it", () => {
+    const cap = { kind: "limited", mb: 512 } as const;
+    const limit = resolveWatchdogLimit(1000, cap);
+    expect(limit).toEqual({ mb: 1000, source: "config" });
+    const v = retentionVerdict({
+      cap,
+      watchdogMb: limit.mb,
+      watchdogSource: limit.source,
+      retainedBytes: 0,
+      rate: null,
+    });
+    expect(v.level).toBe("warn");
+    expect(v.message).toContain("watchdog.maxRetainedWalMb=1000");
+    expect(v.message).toContain("max_slot_wal_keep_size=512MB");
+  });
+
+  test("an explicit setting below the cap is kept and does not warn", () => {
+    const cap = { kind: "limited", mb: 4096 } as const;
+    const limit = resolveWatchdogLimit(1000, cap);
+    expect(limit).toEqual({ mb: 1000, source: "config" });
+    const v = retentionVerdict({
+      cap,
+      watchdogMb: limit.mb,
+      watchdogSource: limit.source,
+      retainedBytes: 0,
+      rate: null,
+    });
+    expect(v.level).toBe("ok");
+  });
+
+  test("an explicit 2048 is explicit: it is not replaced by the derived value", () => {
+    expect(resolveWatchdogLimit(2048, { kind: "limited", mb: 512 })).toEqual({
+      mb: 2048,
+      source: "config",
+    });
+  });
+
+  test("a derived limit is always below the cap it came from, so it never warns", () => {
+    for (const mb of [2, 100, 512, 4096]) {
+      const cap = { kind: "limited", mb } as const;
+      const limit = resolveWatchdogLimit(undefined, cap);
+      expect(limit.mb).toBeLessThan(mb);
+      const v = retentionVerdict({
+        cap,
+        watchdogMb: limit.mb,
+        watchdogSource: limit.source,
+        retainedBytes: 0,
+        rate: null,
+      });
+      expect(v.level).toBe("ok");
+    }
+  });
+});
+
+describe("retentionVerdict - says where the watchdog limit came from", () => {
+  test("a derived limit names the 75% rule and the unset option", () => {
+    const v = retentionVerdict({
+      cap: { kind: "limited", mb: 512 },
+      watchdogMb: 384,
+      watchdogSource: "derived",
+      retainedBytes: 0,
+      rate: null,
+    });
+    expect(v.level).toBe("ok");
+    expect(v.message).toContain("max_slot_wal_keep_size=512MB");
+    expect(v.message).toContain("384MB");
+    expect(v.message).toContain("75% of the cap");
+    expect(v.message).toContain("watchdog.maxRetainedWalMb not set");
+  });
+
+  test("the default against an unlimited cap says it is the default", () => {
+    const v = retentionVerdict({
+      cap: { kind: "unlimited" },
+      watchdogMb: 2048,
+      watchdogSource: "default",
+      retainedBytes: 0,
+      rate: null,
+    });
+    expect(v.message).toContain("2048MB, default");
+    expect(v.message).toContain("watchdog.maxRetainedWalMb not set");
+  });
+
+  test("an explicit limit says it was set in config", () => {
+    const v = retentionVerdict({
+      cap: { kind: "limited", mb: 4096 },
+      watchdogMb: 2048,
+      watchdogSource: "config",
+      retainedBytes: 0,
+      rate: null,
+    });
+    expect(v.message).toContain("2048MB, set in watchdog.maxRetainedWalMb");
+  });
+
+  test("no source given reads as an explicit setting", () => {
+    const v = retentionVerdict({
+      cap: { kind: "unlimited" },
+      watchdogMb: 2048,
+      retainedBytes: 0,
+      rate: null,
+    });
+    expect(v.message).toContain("set in watchdog.maxRetainedWalMb");
+  });
+});
+
+describe("parseIdleSlotTimeout - pg_settings row to the PG18 idle timeout", () => {
+  test("no row means the parameter does not exist (PG < 18)", () => {
+    expect(parseIdleSlotTimeout(undefined)).toEqual({ kind: "absent" });
+  });
+
+  test("0 is the default and means disabled", () => {
+    expect(parseIdleSlotTimeout({ setting: "0", unit: "s" })).toEqual({ kind: "disabled" });
+  });
+
+  test("a positive value is a timeout in seconds", () => {
+    expect(parseIdleSlotTimeout({ setting: "300", unit: "s" })).toEqual({
+      kind: "timeout",
+      seconds: 300,
+    });
+    expect(parseIdleSlotTimeout({ setting: "86400", unit: "s" })).toEqual({
+      kind: "timeout",
+      seconds: 86_400,
+    });
+  });
+
+  test("an unexpected unit or a non-number throws instead of being read as seconds", () => {
+    expect(() => parseIdleSlotTimeout({ setting: "5", unit: "min" })).toThrow(/unit/);
+    expect(() => parseIdleSlotTimeout({ setting: "5", unit: null })).toThrow(/unit/);
+    expect(() => parseIdleSlotTimeout({ setting: "soon", unit: "s" })).toThrow(/setting/);
+    expect(() => parseIdleSlotTimeout({ setting: "-1", unit: "s" })).toThrow(/setting/);
+  });
+});
+
+describe("idleTimeoutVerdict", () => {
+  test("PG < 18 has nothing to say", () => {
+    expect(idleTimeoutVerdict({ kind: "absent" })).toBeNull();
+  });
+
+  test("disabled is ok and says no slot is invalidated for being idle", () => {
+    const v = idleTimeoutVerdict({ kind: "disabled" });
+    expect(v?.level).toBe("ok");
+    expect(v?.message).toContain("idle_replication_slot_timeout=0");
+  });
+
+  test("a timeout warns with the value, the docs' meaning, the consequence and the fix", () => {
+    const v = idleTimeoutVerdict({ kind: "timeout", seconds: 3600 });
+    expect(v?.level).toBe("warn");
+    const m = v?.message ?? "";
+    expect(m).toContain("idle_replication_slot_timeout=3600s");
+    expect(m).toContain("1h 0m");
+    // the docs' wording: inactive = not used by a replication connection, invalidated at checkpoint
+    expect(m).toContain("not used by a replication connection");
+    expect(m).toContain("checkpoint");
+    expect(m).toContain("independently of max_slot_wal_keep_size");
+    expect(m).toContain("cannot resume");
+    expect(m).toContain("idle_replication_slot_timeout = 0");
+    expect(m).toContain("https://www.postgresql.org/docs/18/runtime-config-replication.html");
+  });
+});
+
 describe("retentionVerdict - does the watchdog fire before Postgres drops the slot?", () => {
   const rate = { bps: 2 * MIB, basis: "3s sample" };
 
@@ -233,13 +431,14 @@ function fakeDb(routes: [needle: string, rows: unknown[] | (() => unknown[])][])
   } as unknown as Db;
 }
 
-const cfg = (watchdogMb: number) =>
+/** `undefined` leaves watchdog.maxRetainedWalMb unset, as a config without the key does. */
+const cfg = (watchdogMb?: number) =>
   ConfigSchema.parse({
     source: { ref: "a".repeat(20) },
     target: { ref: "b".repeat(20) },
     replication: { tables: ["public.t"], slot: "slot_x" },
     reconcile: { tables: [{ name: "public.t" }] },
-    watchdog: { maxRetainedWalMb: watchdogMb },
+    watchdog: watchdogMb === undefined ? {} : { maxRetainedWalMb: watchdogMb },
   });
 
 function sink() {
@@ -252,10 +451,17 @@ function sink() {
 }
 
 /** Two LSN samples 2 s apart at 1 MiB/s, then pg_stat_wal averaging 0.5 MiB/s over a day. */
-function walRoutes(settingMb: string | null, opts: { statWal?: boolean } = {}) {
+function walRoutes(
+  settingMb: string | null,
+  opts: { statWal?: boolean; idleSeconds?: string } = {},
+) {
   let lsnCalls = 0;
   return [
-    ["pg_settings", settingMb === null ? [] : [{ setting: settingMb, unit: "MB" }]],
+    ["max_slot_wal_keep_size", settingMb === null ? [] : [{ setting: settingMb, unit: "MB" }]],
+    [
+      "idle_replication_slot_timeout",
+      opts.idleSeconds === undefined ? [] : [{ setting: opts.idleSeconds, unit: "s" }],
+    ],
     ["pg_replication_slots", []],
     [
       "pg_current_wal_lsn",
@@ -370,5 +576,185 @@ describe("checkSlotRetention - the doctor check", () => {
     await checkSlotRetention(fakeDb(routes), cfg(2048), s, opts);
     // 12 MiB left at 1 MiB/s
     expect(s.out[0]?.msg).toContain("12s");
+  });
+
+  test("an unset watchdog against a 512 MB cap derives 384 MB and passes (work-pgmig#38)", async () => {
+    const s = sink();
+    await checkSlotRetention(fakeDb(walRoutes("512")), cfg(), s, opts);
+    expect(s.out).toHaveLength(1);
+    expect(s.out[0]?.level).toBe("ok");
+    expect(s.out[0]?.msg).toContain("max_slot_wal_keep_size=512MB");
+    expect(s.out[0]?.msg).toContain("384MB");
+    expect(s.out[0]?.msg).toContain("75% of the cap");
+  });
+
+  test("an unset watchdog against an unlimited cap keeps 2048 MB and says it is the default", async () => {
+    const s = sink();
+    await checkSlotRetention(fakeDb(walRoutes("-1")), cfg(), s, opts);
+    expect(s.out[0]?.level).toBe("ok");
+    expect(s.out[0]?.msg).toContain("2048MB, default");
+  });
+
+  test("an explicit 1000 against a 512 MB cap still warns", async () => {
+    const s = sink();
+    await checkSlotRetention(fakeDb(walRoutes("512")), cfg(1000), s, opts);
+    expect(s.out).toHaveLength(1);
+    expect(s.out[0]?.level).toBe("warn");
+    expect(s.out[0]?.msg).toContain("watchdog.maxRetainedWalMb=1000");
+  });
+
+  test("an unreadable cap with an unset watchdog names the 2048 MB default", async () => {
+    const db = fakeDb([
+      [
+        "max_slot_wal_keep_size",
+        () => {
+          throw new Error("permission denied");
+        },
+      ],
+    ]);
+    const s = sink();
+    await checkSlotRetention(db, cfg(), s, opts);
+    expect(s.out).toHaveLength(1);
+    expect(s.out[0]?.level).toBe("warn");
+    expect(s.out[0]?.msg).toContain("2048MB, default");
+  });
+});
+
+describe("doctor: idle_replication_slot_timeout (PG18+, work-pgmig#39)", () => {
+  const opts = { sampleMs: 2000, sleep: async () => {} };
+
+  test("a nonzero timeout adds a warning that quotes the value", async () => {
+    const s = sink();
+    await checkSlotRetention(fakeDb(walRoutes("-1", { idleSeconds: "3600" })), cfg(), s, opts);
+    const idle = s.out.filter((o) => o.msg.includes("idle_replication_slot_timeout"));
+    expect(idle).toHaveLength(1);
+    expect(idle[0]?.level).toBe("warn");
+    expect(idle[0]?.msg).toContain("idle_replication_slot_timeout=3600s");
+  });
+
+  test("the default 0 passes", async () => {
+    const s = sink();
+    await checkSlotRetention(fakeDb(walRoutes("-1", { idleSeconds: "0" })), cfg(), s, opts);
+    const idle = s.out.filter((o) => o.msg.includes("idle_replication_slot_timeout"));
+    expect(idle).toHaveLength(1);
+    expect(idle[0]?.level).toBe("ok");
+  });
+
+  test("PG < 18 (no pg_settings row) prints nothing about it and never errors", async () => {
+    const s = sink();
+    await checkSlotRetention(fakeDb(walRoutes("512")), cfg(), s, opts);
+    expect(s.out.filter((o) => o.msg.includes("idle_replication_slot_timeout"))).toEqual([]);
+  });
+
+  test("an unreadable setting is not a warning: the cap warning already covers a dead catalog", async () => {
+    const routes = walRoutes("-1");
+    routes[1] = [
+      "idle_replication_slot_timeout",
+      () => {
+        throw new Error("permission denied");
+      },
+    ];
+    const s = sink();
+    await checkSlotRetention(fakeDb(routes), cfg(), s, opts);
+    expect(s.out.filter((o) => o.msg.includes("idle_replication_slot_timeout"))).toEqual([]);
+    expect(s.out).toHaveLength(1);
+  });
+
+  test("the query reads pg_settings by name, so a server without the setting returns no row", async () => {
+    const sqls: string[] = [];
+    const db = {
+      unsafe: async (sql: string) => {
+        sqls.push(sql);
+        return [];
+      },
+    } as unknown as Db;
+    expect(await readIdleSlotTimeout(db)).toEqual({ kind: "absent" });
+    expect(sqls).toHaveLength(1);
+    expect(sqls[0]).toContain("pg_settings");
+    expect(sqls[0]).toContain("name = 'idle_replication_slot_timeout'");
+    // current_setting()/SHOW would raise on PG13-17
+    expect(sqls[0]).not.toMatch(/current_setting|SHOW/i);
+  });
+});
+
+describe("announceSlotCap - the watch start-up lines and the resolved limit", () => {
+  function capture() {
+    const out = { info: [] as string[], warn: [] as string[], detail: [] as string[] };
+    return {
+      out,
+      log: {
+        info: (m: string) => out.info.push(m),
+        warn: (m: string) => out.warn.push(m),
+        detail: (m: string) => out.detail.push(m),
+      },
+    };
+  }
+
+  test("unset with a 512 MB cap returns the derived 384 MB and logs its origin", async () => {
+    const c = capture();
+    const limit = await announceSlotCap(fakeDb(walRoutes("512")), undefined, c.log);
+    expect(limit).toEqual({ mb: 384, source: "derived" });
+    expect(c.out.warn).toEqual([]);
+    expect(c.out.info.some((m) => m.includes("384MB") && m.includes("75% of the cap"))).toBe(true);
+  });
+
+  test("an explicit 1000 against a 512 MB cap is returned unchanged with a warning", async () => {
+    const c = capture();
+    const limit = await announceSlotCap(fakeDb(walRoutes("512")), 1000, c.log);
+    expect(limit).toEqual({ mb: 1000, source: "config" });
+    expect(c.out.warn).toHaveLength(1);
+    expect(c.out.warn[0]).toContain("watchdog.maxRetainedWalMb=1000");
+  });
+
+  test("an unlimited cap returns the default and says so", async () => {
+    const c = capture();
+    const limit = await announceSlotCap(fakeDb(walRoutes("-1")), undefined, c.log);
+    expect(limit).toEqual({ mb: 2048, source: "default" });
+    expect(c.out.info.some((m) => m.includes("2048MB, default"))).toBe(true);
+  });
+
+  test("a source without the parameter returns the default and says so", async () => {
+    const c = capture();
+    const limit = await announceSlotCap(fakeDb(walRoutes(null)), undefined, c.log);
+    expect(limit).toEqual({ mb: 2048, source: "default" });
+    expect(c.out.info.some((m) => m.includes("2048MB, default"))).toBe(true);
+  });
+
+  test("an unreadable cap returns the default, logs why and never throws", async () => {
+    const db = fakeDb([
+      [
+        "pg_settings",
+        () => {
+          throw new Error("permission denied");
+        },
+      ],
+    ]);
+    const c = capture();
+    const limit = await announceSlotCap(db, undefined, c.log);
+    expect(limit).toEqual({ mb: 2048, source: "default" });
+    const all = [...c.out.info, ...c.out.detail, ...c.out.warn].join("\n");
+    expect(all).toContain("permission denied");
+    expect(all).toContain("2048MB, default");
+  });
+
+  test("a nonzero idle timeout is printed once; zero and PG < 18 print nothing", async () => {
+    const withTimeout = capture();
+    await announceSlotCap(
+      fakeDb(walRoutes("-1", { idleSeconds: "600" })),
+      undefined,
+      withTimeout.log,
+    );
+    const idle = [...withTimeout.out.info, ...withTimeout.out.warn].filter((m) =>
+      m.includes("idle_replication_slot_timeout"),
+    );
+    expect(idle).toHaveLength(1);
+    expect(idle[0]).toContain("idle_replication_slot_timeout=600s");
+
+    for (const idleSeconds of ["0", undefined]) {
+      const quiet = capture();
+      await announceSlotCap(fakeDb(walRoutes("-1", { idleSeconds })), undefined, quiet.log);
+      const all = [...quiet.out.info, ...quiet.out.warn, ...quiet.out.detail];
+      expect(all.some((m) => m.includes("idle_replication_slot_timeout"))).toBe(false);
+    }
   });
 });

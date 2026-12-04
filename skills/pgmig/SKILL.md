@@ -83,7 +83,8 @@ replicate   empty publication + ADD TABLE (never FOR ALL TABLES - needs
             the target's DDL log.
   |
 watch       polls pg_subscription_rel until all tables srsubstate='r'; aborts on
-            WAL-bloat > watchdog.maxRetainedWalMb, slot wal_status='lost'
+            WAL-bloat > the watchdog limit (watchdog.maxRetainedWalMb, else 75% of
+            the source's max_slot_wal_keep_size), slot wal_status='lost'
             (unrecoverable), or rising apply/sync error counts / no running
             worker. Tolerates <= 5 consecutive transient poll errors. Live %.
   |

@@ -44,13 +44,26 @@ function fakeDb(template: (sql: string, values: unknown[]) => unknown[], unsafe?
   return fn as Db;
 }
 
-const healthySource = (cap?: { setting: string; unit: string }) =>
+const healthySource = (
+  cap?: { setting: string; unit: string },
+  opts: { retainedMb?: number; idle?: { setting: string; unit: string } } = {},
+) =>
   fakeDb(
     (sql) =>
       sql.includes("pg_replication_slots")
-        ? [{ retained_bytes: 0, active: true, wal_status: "reserved" }]
+        ? [
+            {
+              retained_bytes: (opts.retainedMb ?? 0) * 1_048_576,
+              active: true,
+              wal_status: "reserved",
+            },
+          ]
         : [],
-    (sql) => (cap && sql.includes("pg_settings") ? [cap] : []),
+    (sql) => {
+      if (cap && sql.includes("max_slot_wal_keep_size")) return [cap];
+      if (opts.idle && sql.includes("idle_replication_slot_timeout")) return [opts.idle];
+      return [];
+    },
   );
 
 const syncingTarget = (unsafe?: Unsafe) =>
@@ -120,11 +133,95 @@ describe("watch: slot-retention cap line", () => {
     expect(infos.some((m) => m.includes("unlimited"))).toBe(true);
   });
 
-  test("an unknown cap prints nothing", async () => {
+  test("a source without the parameter logs the default limit and its origin", async () => {
     await expect(watch(healthySource(), syncingTarget(), cfg())).rejects.toThrow(
       "sync did not complete",
     );
-    expect(infos.concat(warnings).some((m) => m.includes("max_slot_wal_keep_size"))).toBe(false);
+    expect(warnings.some((m) => m.includes("max_slot_wal_keep_size"))).toBe(false);
+    expect(infos.filter((m) => m.includes("2048MB, default"))).toHaveLength(1);
+  });
+});
+
+describe("watch: watchdog limit derived from the source's cap (work-pgmig#38)", () => {
+  test("unset limit on a 512 MB cap is 384 MB, logged with its origin, no warning", async () => {
+    await expect(
+      watch(healthySource({ setting: "512", unit: "MB" }), syncingTarget(), cfg()),
+    ).rejects.toThrow("sync did not complete");
+    expect(warnings.filter((m) => m.includes("max_slot_wal_keep_size"))).toEqual([]);
+    const line = infos.filter((m) => m.includes("384MB") && m.includes("75% of the cap"));
+    expect(line).toHaveLength(1);
+    expect(line[0]).toContain("watchdog.maxRetainedWalMb not set");
+  });
+
+  test("the watchdog aborts at the derived limit, before the 512 MB cap", async () => {
+    await expect(
+      watch(
+        healthySource({ setting: "512", unit: "MB" }, { retainedMb: 400 }),
+        syncingTarget(),
+        cfg(),
+      ),
+    ).rejects.toThrow(/WAL watchdog: slot retains 400MB > 384MB limit \(75% of the cap/);
+  });
+
+  test("below the derived limit the watch keeps polling", async () => {
+    await expect(
+      watch(
+        healthySource({ setting: "512", unit: "MB" }, { retainedMb: 300 }),
+        syncingTarget(),
+        cfg(),
+      ),
+    ).rejects.toThrow("sync did not complete");
+  });
+
+  test("an explicit limit above the cap is kept: the watch warns instead of aborting at 384", async () => {
+    await expect(
+      watch(
+        healthySource({ setting: "512", unit: "MB" }, { retainedMb: 400 }),
+        syncingTarget(),
+        cfg({ watchdogMb: 1000 }),
+      ),
+    ).rejects.toThrow("sync did not complete");
+    const w = warnings.filter((m) => m.includes("max_slot_wal_keep_size"));
+    expect(w).toHaveLength(1);
+    expect(w[0]).toContain("watchdog.maxRetainedWalMb=1000");
+  });
+
+  test("an unlimited cap keeps the 2048 MB default and aborts there", async () => {
+    await expect(
+      watch(
+        healthySource({ setting: "-1", unit: "MB" }, { retainedMb: 2100 }),
+        syncingTarget(),
+        cfg(),
+      ),
+    ).rejects.toThrow(/slot retains 2100MB > 2048MB limit \(default/);
+  });
+});
+
+describe("watch: idle_replication_slot_timeout (PG18+, work-pgmig#39)", () => {
+  test("a nonzero timeout is printed once at start with the value", async () => {
+    await expect(
+      watch(
+        healthySource({ setting: "-1", unit: "MB" }, { idle: { setting: "900", unit: "s" } }),
+        syncingTarget(),
+        cfg({ polls: 3 }),
+      ),
+    ).rejects.toThrow("sync did not complete");
+    const lines = infos.concat(warnings).filter((m) => m.includes("idle_replication_slot_timeout"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("idle_replication_slot_timeout=900s");
+  }, 15_000);
+
+  test("zero and a server without the setting print nothing", async () => {
+    for (const idle of [{ setting: "0", unit: "s" }, undefined]) {
+      infos.length = 0;
+      warnings.length = 0;
+      await expect(
+        watch(healthySource({ setting: "-1", unit: "MB" }, { idle }), syncingTarget(), cfg()),
+      ).rejects.toThrow("sync did not complete");
+      expect(
+        infos.concat(warnings, details).some((m) => m.includes("idle_replication_slot_timeout")),
+      ).toBe(false);
+    }
   });
 });
 

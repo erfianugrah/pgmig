@@ -23,6 +23,18 @@ versions may carry behaviour changes.
   512 MB under the Free Plan WAL heading, under pgmig's 2048 MB watchdog default.
   Whether a paid-plan project keeps 512 MB was not checked, so the value is read,
   never assumed. Live-checked on PG 15 to 19. (work-pgmig#36)
+- **`doctor` warns, and `watch` prints once, when a PG18+ source sets
+  `idle_replication_slot_timeout`.** PG18 invalidates a replication slot that
+  has been inactive (not used by a replication connection) for longer than the
+  timeout, at the next checkpoint, whatever the slot retains and independently of
+  `max_slot_wal_keep_size`; the default is 0 (disabled), the unit is seconds,
+  and it does not apply to slots that do not reserve WAL or to slots synced onto
+  a standby (https://www.postgresql.org/docs/18/runtime-config-replication.html).
+  On a PG 18.7 scratch server an idle logical slot read `wal_status=lost`,
+  `invalidation_reason=idle_timeout` after a checkpoint past a 2 s timeout, and a
+  streamed slot stayed `reserved`. The value is read from `pg_settings` by name,
+  so PG13-17 (no such parameter) return no row instead of raising; checked live
+  on PG 17 and 18. (work-pgmig#39)
 - **`cutover --with-auth-data`** (also `run --through cutover --with-auth-data`):
   after the lag drain and sequence resync, dumps the source's `auth` rows
   (`auth.schema_migrations` excluded) and, in one transaction on the target,
@@ -87,6 +99,17 @@ versions may carry behaviour changes.
   when physical replicas stream from the source.
 
 ### Changed
+
+- **`watchdog.maxRetainedWalMb` is derived from the source when unset.** The key
+  no longer has a schema default. Unset, the watchdog limit is 75% of the source's
+  live `max_slot_wal_keep_size` when that is finite (384 MB for Supabase's 512 MB),
+  so the watchdog fires before Postgres drops the slot; with `-1` (unlimited), an
+  unreadable setting or PG < 13 it stays 2048 MB. A value you set always wins and
+  is warned about when it is at or above the cap, which includes
+  `maxRetainedWalMb: 2048` copied from an older example config: delete the key to
+  get the derived limit. `doctor` and `watch` say where the limit came from, and
+  the abort message names it. Before this, a default config warned on every
+  Supabase-image source because 2048 sat above the 512 MB cap. (work-pgmig#38)
 
 - **`replicate` refuses `replication.copyData: false` unless you pass
   `--confirm-target-aligned`** (also `run --confirm-target-aligned`). copy_data=false

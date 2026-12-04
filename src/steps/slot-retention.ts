@@ -1,9 +1,9 @@
-import type { Config } from "../config.ts";
+import { type Config, DEFAULT_MAX_RETAINED_WAL_MB } from "../config.ts";
 import type { Db } from "../db.ts";
 import { log } from "../log.ts";
 
 /**
- * Does the WAL watchdog fire before Postgres drops the slot? (work-pgmig#36)
+ * Does the WAL watchdog fire before Postgres drops the slot? (work-pgmig#36, #38, #39)
  *
  * `max_slot_wal_keep_size` caps how much WAL a replication slot may pin. Past the cap, at the next
  * checkpoint, Postgres removes WAL the subscriber has not read and marks the slot
@@ -11,7 +11,13 @@ import { log } from "../log.ts";
  * The watchdog (`watchdog.maxRetainedWalMb`) aborts `watch` early enough to save the source disk
  * - but only if its limit sits BELOW the cap. Default is -1 (unlimited) in Postgres; Supabase's
  * platform sets 512 MB (docs: https://supabase.com/docs/guides/platform/database-size), under
- * pgmig's 2048 MB watchdog default. `doctor` and `watch` read the live value rather than assume.
+ * pgmig's 2048 MB fallback limit, so a limit the user did not set is derived from the live cap
+ * (`resolveWatchdogLimit`) and an explicit one is only warned about. `doctor` and `watch` read
+ * the live value rather than assume.
+ *
+ * PG18 added `idle_replication_slot_timeout`, a second way to lose the slot: an inactive slot is
+ * invalidated at a checkpoint once idle that long, whatever it retains. Read here, warned about in
+ * `doctor`, printed once by `watch`.
  *
  * Everything here is read-only. The pure parts are exported for tests.
  */
@@ -96,15 +102,62 @@ export function secondsUntil(
   return remaining <= 0 ? 0 : remaining / rateBps;
 }
 
+/** The share of the cap a derived or suggested watchdog limit takes. */
+const WATCHDOG_CAP_FRACTION = 0.75;
+
 /** Pure: a watchdog limit that leaves a quarter of the cap as headroom for the poll interval
  *  and for Postgres enforcing the cap at checkpoint time (a judgment call, not a measurement). */
 export function suggestWatchdogMb(capMb: number): number {
-  return Math.max(1, Math.floor(capMb * 0.75));
+  return Math.max(1, Math.floor(capMb * WATCHDOG_CAP_FRACTION));
+}
+
+/** Where the watchdog limit came from: the user's `watchdog.maxRetainedWalMb` (`config`), a
+ *  share of the source's live cap (`derived`), or the fallback constant (`default`). */
+export type WatchdogSource = "config" | "derived" | "default";
+
+export interface WatchdogLimit {
+  mb: number;
+  source: WatchdogSource;
+}
+
+/**
+ * Pure: the watchdog limit in force (work-pgmig#38). An explicit `watchdog.maxRetainedWalMb`
+ * always wins (the verdict warns when it sits at or above the cap). Unset, a finite cap gives 75%
+ * of it (`suggestWatchdogMb`, the value doctor suggests), so the watchdog fires before Postgres
+ * drops the slot on Supabase's 512 MB image. An unlimited cap (-1), a source without the
+ * parameter (PG < 13) or an unreadable one (`null`) gives the 2048 MB fallback.
+ */
+export function resolveWatchdogLimit(
+  configuredMb: number | undefined,
+  cap: SlotCap | null,
+): WatchdogLimit {
+  if (configuredMb !== undefined) return { mb: configuredMb, source: "config" };
+  if (cap?.kind === "limited") return { mb: suggestWatchdogMb(cap.mb), source: "derived" };
+  return { mb: DEFAULT_MAX_RETAINED_WAL_MB, source: "default" };
+}
+
+/** Pure: how the limit came about, for the log lines. */
+export function watchdogOrigin(source: WatchdogSource): string {
+  switch (source) {
+    case "config":
+      return "set in watchdog.maxRetainedWalMb";
+    case "derived":
+      return `${WATCHDOG_CAP_FRACTION * 100}% of the cap, watchdog.maxRetainedWalMb not set`;
+    case "default":
+      return "default, watchdog.maxRetainedWalMb not set";
+  }
+}
+
+/** Pure: `384MB, 75% of the cap, watchdog.maxRetainedWalMb not set`. */
+export function describeWatchdogLimit(limit: WatchdogLimit): string {
+  return `${limit.mb}MB, ${watchdogOrigin(limit.source)}`;
 }
 
 export interface RetentionInputs {
   cap: SlotCap;
   watchdogMb: number;
+  /** Where `watchdogMb` came from; read as an explicit setting when omitted. */
+  watchdogSource?: WatchdogSource;
   /** WAL our slot already retains (0 before `replicate`). */
   retainedBytes: number;
   rate: WalRate | null;
@@ -120,6 +173,7 @@ export interface RetentionVerdict {
 /** Pure: the cap against the watchdog limit, with the time-to-loss estimate. */
 export function retentionVerdict(i: RetentionInputs): RetentionVerdict {
   const { cap, watchdogMb: w } = i;
+  const limit: WatchdogLimit = { mb: w, source: i.watchdogSource ?? "config" };
   const toWatchdog = secondsUntil(w, i.retainedBytes, i.rate?.bps ?? null);
   const toCap =
     cap.kind === "limited" ? secondsUntil(cap.mb, i.retainedBytes, i.rate?.bps ?? null) : null;
@@ -135,10 +189,13 @@ export function retentionVerdict(i: RetentionInputs): RetentionVerdict {
       : `WAL generation reads ~${formatRate(i.rate.bps)} (${i.rate.basis}): no time-to-loss estimate`;
 
   if (cap.kind === "limited" && w >= cap.mb) {
+    // Only a derived limit on a 0 or 1 MB cap can land here without the user setting a value.
+    const subject =
+      limit.source === "config" ? `watchdog.maxRetainedWalMb=${w}` : `the watchdog limit (${w}MB)`;
     return {
       level: "warn",
       message:
-        `watchdog.maxRetainedWalMb=${w} is at or above the source's max_slot_wal_keep_size=${cap.mb}MB: ` +
+        `${subject} is at or above the source's max_slot_wal_keep_size=${cap.mb}MB: ` +
         "Postgres invalidates the slot (wal_status=lost) before the watchdog can abort, and a lost " +
         "slot cannot resume - the migration would restart from a new copy. " +
         (estimate && toCap !== null ? `${estimate}. ` : "") +
@@ -151,7 +208,9 @@ export function retentionVerdict(i: RetentionInputs): RetentionVerdict {
   if (cap.kind === "limited") {
     return {
       level: "ok",
-      message: `source max_slot_wal_keep_size=${cap.mb}MB, above the watchdog limit (${w}MB): the watchdog fires first`,
+      message:
+        `source max_slot_wal_keep_size=${cap.mb}MB, above the watchdog limit ` +
+        `(${describeWatchdogLimit(limit)}): the watchdog fires first`,
       detail: estimate ?? undefined,
     };
   }
@@ -162,9 +221,65 @@ export function retentionVerdict(i: RetentionInputs): RetentionVerdict {
   return {
     level: "ok",
     message:
-      `${head}: retention cannot invalidate the slot, so the watchdog (${w}MB) is the only guard ` +
-      "for the source disk",
+      `${head}: retention cannot invalidate the slot, so the watchdog ` +
+      `(${describeWatchdogLimit(limit)}) is the only guard for the source disk`,
     detail: estimate ?? undefined,
+  };
+}
+
+/**
+ * PG18's `idle_replication_slot_timeout` (work-pgmig#39). `absent` = the parameter does not exist
+ * (PG < 18); `disabled` = 0, the default.
+ */
+export type IdleSlotTimeout =
+  | { kind: "absent" }
+  | { kind: "disabled" }
+  | { kind: "timeout"; seconds: number };
+
+/** Pure: one `pg_settings` row (setting, unit) of `idle_replication_slot_timeout` to a timeout.
+ *  The GUC is in seconds (a value set as `5min` reads back as 300); any other unit, a
+ *  non-number or a negative throws rather than guess. */
+export function parseIdleSlotTimeout(
+  row: { setting: string; unit: string | null } | undefined,
+): IdleSlotTimeout {
+  if (!row) return { kind: "absent" };
+  if (row.unit !== "s") throw new Error(`unexpected pg_settings unit ${JSON.stringify(row.unit)}`);
+  const n = Number(row.setting);
+  if (!Number.isInteger(n) || n < 0)
+    throw new Error(`unexpected pg_settings setting ${row.setting}`);
+  return n === 0 ? { kind: "disabled" } : { kind: "timeout", seconds: n };
+}
+
+const PG18_REPLICATION_CONFIG_DOCS =
+  "https://www.postgresql.org/docs/18/runtime-config-replication.html";
+
+/** Pure: the verdict on the idle timeout, or null when the server has no such parameter. The
+ *  wording follows the PG18 docs (read 2026-12-04): slots "inactive (not used by a replication
+ *  connection) for longer than this duration" are invalidated, "during checkpoint", and the
+ *  mechanism does not apply to slots that do not reserve WAL or to synced standby slots. */
+export function idleTimeoutVerdict(
+  t: IdleSlotTimeout,
+): { level: "ok" | "warn"; message: string } | null {
+  if (t.kind === "absent") return null;
+  if (t.kind === "disabled") {
+    return {
+      level: "ok",
+      message:
+        "source idle_replication_slot_timeout=0 (PG18+, disabled): an inactive slot is not " +
+        "invalidated for being idle",
+    };
+  }
+  return {
+    level: "warn",
+    message:
+      `source idle_replication_slot_timeout=${t.seconds}s (${formatDuration(t.seconds)}): Postgres ` +
+      "18+ invalidates a replication slot that has stayed inactive (not used by a replication " +
+      "connection) for longer than this, at the next checkpoint, independently of " +
+      "max_slot_wal_keep_size and however little WAL it retains. An invalidated slot cannot " +
+      "resume: a stopped or disabled subscription, or a pause between `replicate` and `watch`, " +
+      "longer than this loses the slot and the migration restarts from a new copy. Fix: keep " +
+      "the subscription running, or set idle_replication_slot_timeout = 0 (the default, " +
+      `disabled) on the source where the platform allows it (${PG18_REPLICATION_CONFIG_DOCS}).`,
   };
 }
 
@@ -176,6 +291,18 @@ export async function readSlotCap(db: Db): Promise<SlotCap> {
     "SELECT setting, unit FROM pg_settings WHERE name = 'max_slot_wal_keep_size'",
   );
   return parseSlotCap(row as { setting: string; unit: string | null } | undefined);
+}
+
+/**
+ * The source's `idle_replication_slot_timeout`. Read from `pg_settings`, which lists only the
+ * parameters this server has, so PG13-17 return no row (`absent`) where `SHOW` or
+ * `current_setting()` would raise "unrecognized configuration parameter".
+ */
+export async function readIdleSlotTimeout(db: Db): Promise<IdleSlotTimeout> {
+  const [row] = await db.unsafe(
+    "SELECT setting, unit FROM pg_settings WHERE name = 'idle_replication_slot_timeout'",
+  );
+  return parseIdleSlotTimeout(row as { setting: string; unit: string | null } | undefined);
 }
 
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -239,33 +366,40 @@ export interface RetentionSink {
   warn(msg: string): void;
 }
 
+type ProbeOpts = { sampleMs?: number; sleep?: (ms: number) => Promise<void> };
+
 /**
- * Doctor check: the source's `max_slot_wal_keep_size` against `watchdog.maxRetainedWalMb`, with
- * the time a stalled subscriber needs to hit each. Warns when the watchdog cannot fire first.
- * An unreadable cap is one warning, never a throw.
+ * Doctor check: the source's `max_slot_wal_keep_size` against the watchdog limit in force
+ * (`watchdog.maxRetainedWalMb`, or 75% of the cap when unset), with the time a stalled subscriber
+ * needs to hit each. Warns when the watchdog cannot fire first. An unreadable cap is one warning,
+ * never a throw.
  */
-export async function checkSlotRetention(
+async function checkSlotCap(
   source: Db,
   cfg: Config,
   sink: RetentionSink,
-  opts: { sampleMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+  opts: ProbeOpts,
 ): Promise<void> {
+  const configured = cfg.watchdog.maxRetainedWalMb;
   let cap: SlotCap;
   try {
     cap = await readSlotCap(source);
   } catch (e) {
+    const fallback = resolveWatchdogLimit(configured, null);
     sink.warn(
       `could not read the source's max_slot_wal_keep_size (${e instanceof Error ? e.message : String(e)}); ` +
-        `if it is below watchdog.maxRetainedWalMb (${cfg.watchdog.maxRetainedWalMb}MB), Postgres drops ` +
+        `if it is below the watchdog limit (${describeWatchdogLimit(fallback)}), Postgres drops ` +
         "the slot before the watchdog can abort",
     );
     return;
   }
+  const limit = resolveWatchdogLimit(configured, cap);
   const retained = await retainedBytes(source, cfg.replication.slot).catch(() => 0);
   const rate = await measureWalRate(source, opts);
   const v = retentionVerdict({
     cap,
-    watchdogMb: cfg.watchdog.maxRetainedWalMb,
+    watchdogMb: limit.mb,
+    watchdogSource: limit.source,
     retainedBytes: retained,
     rate,
   });
@@ -273,23 +407,71 @@ export async function checkSlotRetention(
   if (v.detail) log.detail(v.detail);
 }
 
+/** Doctor check: PG18's `idle_replication_slot_timeout`. Silent on PG < 18; a failed read is a
+ *  detail line (the cap check beside it already warns about an unreadable `pg_settings`). */
+async function checkIdleSlotTimeout(source: Db, sink: RetentionSink): Promise<void> {
+  try {
+    const v = idleTimeoutVerdict(await readIdleSlotTimeout(source));
+    if (v) sink[v.level](v.message);
+  } catch (e) {
+    log.detail(
+      `could not read the source's idle_replication_slot_timeout: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+}
+
+/** Doctor: everything that can invalidate the replication slot before the watchdog acts. */
+export async function checkSlotRetention(
+  source: Db,
+  cfg: Config,
+  sink: RetentionSink,
+  opts: ProbeOpts = {},
+): Promise<void> {
+  await checkSlotCap(source, cfg, sink, opts);
+  await checkIdleSlotTimeout(source, sink);
+}
+
 /**
- * `watch` start-up line: print the source's cap once (and warn when the watchdog sits at or above
- * it). Silent when the cap does not exist (PG < 13); an unreadable cap is one detail line.
+ * `watch` start-up: resolve the watchdog limit against the source's live cap, print where it
+ * came from (and warn when it sits at or above the cap), print a nonzero PG18
+ * `idle_replication_slot_timeout` once, and return the limit `watch` enforces. An unreadable cap
+ * leaves the 2048 MB fallback and says why; this never throws.
  */
 export async function announceSlotCap(
   db: Db,
-  watchdogMb: number,
+  configuredMb: number | undefined,
   out: Pick<typeof log, "info" | "warn" | "detail"> = log,
-): Promise<void> {
+): Promise<WatchdogLimit> {
+  let cap: SlotCap | null = null;
+  let readError: string | null = null;
   try {
-    const cap = await readSlotCap(db);
-    if (cap.kind === "absent") return;
-    const v = retentionVerdict({ cap, watchdogMb, retainedBytes: 0, rate: null });
-    out[v.level === "warn" ? "warn" : "info"](v.message);
+    cap = await readSlotCap(db);
   } catch (e) {
-    out.detail(
-      `could not read the source's max_slot_wal_keep_size: ${e instanceof Error ? e.message : String(e)}`,
+    readError = e instanceof Error ? e.message : String(e);
+  }
+  const limit = resolveWatchdogLimit(configuredMb, cap);
+  if (cap) {
+    const v = retentionVerdict({
+      cap,
+      watchdogMb: limit.mb,
+      watchdogSource: limit.source,
+      retainedBytes: 0,
+      rate: null,
+    });
+    out[v.level === "warn" ? "warn" : "info"](v.message);
+  } else {
+    out.info(
+      `watchdog limit ${describeWatchdogLimit(limit)} (could not read the source's ` +
+        `max_slot_wal_keep_size: ${readError})`,
     );
   }
+  try {
+    const t = await readIdleSlotTimeout(db);
+    if (t.kind === "timeout") out.info(idleTimeoutVerdict(t)?.message ?? "");
+  } catch (e) {
+    out.detail(
+      `could not read the source's idle_replication_slot_timeout: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+  return limit;
 }

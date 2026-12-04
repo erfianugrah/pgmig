@@ -315,8 +315,9 @@ bun start preflight
 `doctor` must end `READY` (warnings ok). It confirms: target reachable, target version ≥
 source, target role can `CREATE SUBSCRIPTION`, **target has all source extensions**, **your
 data tables exist on the target (schema loaded)**, which cross-schema FKs need rows moved at
-cutover, whether the source's `max_slot_wal_keep_size` sits above `watchdog.maxRetainedWalMb`
-(with a time-to-loss estimate for a stalled subscriber), and, for a Supabase source with network
+cutover, whether the source's `max_slot_wal_keep_size` sits above the watchdog limit in force
+(with a time-to-loss estimate for a stalled subscriber), whether a PG18+ source sets
+`idle_replication_slot_timeout`, and, for a Supabase source with network
 restrictions, whether the target's address is allowed. **Stop if any `✗`.**
 
 ---
@@ -326,7 +327,8 @@ restrictions, whether the target's address is allowed. **Stop if any `✗`.**
 ```bash
 bun start replicate     # creates publication + slot on source, subscription on target
 bun start watch         # polls until all tables srsubstate='r'; aborts if WAL bloats past
-                        # watchdog.maxRetainedWalMb (default 2048) on the source
+                        # the watchdog limit on the source (75% of max_slot_wal_keep_size
+                        # when watchdog.maxRetainedWalMb is unset, else 2048 or your value)
 ```
 
 `replicate` is idempotent-ish: it skips objects that already exist. If you need to start
@@ -334,12 +336,30 @@ over, run `bun start teardown` first.
 
 > **The watchdog only works if it is below the source's `max_slot_wal_keep_size`.** Past that cap
 > Postgres removes WAL the subscriber has not read and the slot goes `wal_status=lost`, which
-> cannot resume. Supabase's Postgres image sets the cap to 512 MB; pgmig's watchdog default is
-> 2048 MB. `doctor` reads the live cap, measures the WAL rate and prints how long a stalled
-> subscriber needs to reach the cap and the watchdog limit, and warns when the watchdog cannot
-> fire first; `watch` prints the cap at start. Lower `watchdog.maxRetainedWalMb` below the cap, or
+> cannot resume. Supabase's Postgres image sets the cap to 512 MB. When
+> `watchdog.maxRetainedWalMb` is unset (leave it out of the config), pgmig derives the limit from
+> the source's live cap as 75% of it (384 MB for 512), so the watchdog fires first; with an
+> unlimited cap (`-1`), an unreadable one or PG < 13 it uses 2048 MB. A value you set is never
+> changed: `doctor` and `watch` warn when it is at or above the cap (including
+> `maxRetainedWalMb: 2048` copied from an older example config). `doctor` reads the live cap,
+> measures the WAL rate and prints how long a stalled subscriber needs to reach the cap and the
+> limit; `watch` prints the limit, where it came from and the cap at start. To get more room,
 > raise the cap (`supabase postgres-config update --remote=<ref> --experimental --config
-> max_slot_wal_keep_size=<n>GB`, CLI only, no restart, needs source disk headroom).
+> max_slot_wal_keep_size=<n>GB`, CLI only, no restart, needs source disk headroom) and the
+> derived limit follows.
+
+> **PG18+ can also drop an idle slot, whatever it retains.** `idle_replication_slot_timeout`
+> (default `0`, disabled; seconds when no unit is given) invalidates a replication slot that has
+> been inactive, "not used by a replication connection", for longer than the timeout, at the
+> next checkpoint
+> (https://www.postgresql.org/docs/18/runtime-config-replication.html). It does not apply to
+> slots that do not reserve WAL or to slots synced onto a standby; a slot with a live
+> connection is not idle. `doctor` warns when it is nonzero and quotes the value, and `watch`
+> prints it once at start. While it is nonzero, do not stop or disable the subscription, and do
+> not leave a gap between `replicate` and `watch` longer than the timeout; a slot lost this way
+> reads `wal_status=lost` with `invalidation_reason=idle_timeout` and the migration restarts
+> from a new copy (`teardown`, then again). Set it to `0` on the source where the platform
+> allows it. PG17 and earlier have no such parameter.
 
 > **`replication.copyData: false` is refused.** The default (`true`) lets the subscription
 > copy a consistent snapshot, then stream from the slot's LSN. With `false` nothing is copied
@@ -397,7 +417,7 @@ observability stack owns the **app-tier** gates (right). Abort if either trips.
 
 | Phase | Watch (data-plane, this tool) | Watch (app-tier, your dashboards) |
 |---|---|---|
-| Initial copy (`watch`) | WAL retained MB < `watchdog.maxRetainedWalMb`; slot `active`; `wal_status` stays `reserved`/`extended` (not `lost`); `apply_error_count`/`sync_error_count` (PG19: `sync_table_error_count`) flat; `watchdog.maxRetainedWalMb` below the source's `max_slot_wal_keep_size` (doctor warns) | source DB CPU / disk IOPS / disk latency headroom; source not approaching connection saturation |
+| Initial copy (`watch`) | WAL retained MB < the watchdog limit (`watch` prints it); slot `active`; `wal_status` stays `reserved`/`extended` (not `lost`); `apply_error_count`/`sync_error_count` (PG19: `sync_table_error_count`) flat; watchdog limit below the source's `max_slot_wal_keep_size` (doctor warns; unset `watchdog.maxRetainedWalMb` derives it); on PG18+, `idle_replication_slot_timeout` is 0 or the subscription is never idle past it (doctor warns) | source DB CPU / disk IOPS / disk latency headroom; source not approaching connection saturation |
 | Verify (`reconcile` 9b) | `RECONCILE PASSED` (zero mismatched buckets, ledger clean) | - |
 | Lag drain + drop subscription (`cutover` 9c) | lag -> 0 within `--max-lag-wait`; quiesce check reports source WAL **quiescent** (`pg_current_wal_lsn()` unchanged across 1.5 s; active write backends are listed only when it is not) | app confirmed in read-only / down; no client write retries hitting the source |
 | Post-repoint (9e) | sequences resynced (cutover log shows each `setval`) | target p95/p99 latency within X% of source baseline; 5xx < Y; connection pool not spiking from retry storms |

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   applyEnvFile,
   ConfigSchema,
+  DEFAULT_MAX_RETAINED_WAL_MB,
   nonEmptyEnv,
   parseEnvFile,
   SecretsSchema,
@@ -25,12 +26,27 @@ describe("ConfigSchema", () => {
     expect(cfg.replication.publication).toBe("region_migration");
     expect(cfg.replication.slot).toBe("region_migration_slot");
     expect(cfg.replication.copyData).toBe(true);
-    expect(cfg.watchdog.maxRetainedWalMb).toBe(2048);
+    // Unset, not 2048: the watchdog derives its limit from the source's slot cap when the user
+    // has not chosen one (steps/slot-retention.ts, work-pgmig#38); 2048 is the fallback constant.
+    expect(cfg.watchdog.maxRetainedWalMb).toBeUndefined();
+    expect(DEFAULT_MAX_RETAINED_WAL_MB).toBe(2048);
     expect(cfg.configSync.auth).toBe(true);
     expect(cfg.configSync.dbPostgres).toBe(false);
     expect(cfg.storage.buckets).toEqual([]);
     expect(cfg.functions.enabled).toBe(false);
     expect(cfg.source.engine).toBe("postgres");
+  });
+
+  test("an explicit maxRetainedWalMb is kept, and must be a positive integer", () => {
+    expect(
+      ConfigSchema.parse({ ...base, watchdog: { maxRetainedWalMb: 1000 } }).watchdog
+        .maxRetainedWalMb,
+    ).toBe(1000);
+    for (const bad of [0, -1, 1.5]) {
+      expect(ConfigSchema.safeParse({ ...base, watchdog: { maxRetainedWalMb: bad } }).success).toBe(
+        false,
+      );
+    }
   });
 
   test("rejects an unknown source engine", () => {

@@ -47,7 +47,11 @@ reconcile:
   ledgerIdColumn: id
 
 watchdog:
-  maxRetainedWalMb: 2048 # abort watch if the slot bloats the source beyond this
+  # Abort watch if the slot bloats the source beyond this many MB. Leave it out to derive the limit
+  # from the source: 75% of its max_slot_wal_keep_size (so the watchdog fires before Postgres drops
+  # the slot), or 2048 when that is -1 (unlimited) or unreadable. A value you set always wins, and
+  # doctor/watch warn when it is at or above the cap.
+  # maxRetainedWalMb: 2048
   pollIntervalSec: 5
   syncTimeoutMin: 240
 

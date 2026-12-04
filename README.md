@@ -291,10 +291,10 @@ bun start watch
 
 **What it does:** Polls the replication status every few seconds and prints one line per poll:
 - How many tables are ready, and how many are still in `init`, `copy` or `synced` state
-- The WAL size being retained by the replication slot (the watchdog aborts if it passes
-  `watchdog.maxRetainedWalMb`) and whether the slot is active
+- The WAL size being retained by the replication slot (the watchdog aborts if it passes its
+  limit, see "Slot retention cap vs the watchdog" below) and whether the slot is active
 - While a copy runs, the bytes copied so far (PG14+, `pg_stat_progress_copy`)
-- Once at start, the source's `max_slot_wal_keep_size` (a warning when the watchdog limit is at or above it)
+- Once at start, the watchdog limit in force and where it came from, the source's `max_slot_wal_keep_size` (a warning when the limit is at or above it), and a nonzero PG18 `idle_replication_slot_timeout`
 
 **Expected output** (the line `src/steps/watch.ts` logs each poll; figures illustrative):
 ```
@@ -303,22 +303,36 @@ sync 2/3 ready (init=0 copy=1 synced=0) | WAL retained 412MB | slot active | cop
 
 Let `watch` run until all tables show `ready`. For large databases, this can take hours.
 
-**Slot retention cap vs the watchdog.** The watchdog (`watchdog.maxRetainedWalMb`, default 2048)
-protects the source disk by aborting `watch` when the slot retains too much WAL. The source can
-also cap retention itself with `max_slot_wal_keep_size` (MB, `-1` = unlimited, the Postgres
-default): past the cap, at the next checkpoint, Postgres removes WAL the subscriber has not read
-and marks the slot `wal_status = lost`. A lost slot cannot resume, so the migration restarts from
-a new copy. If the watchdog limit is at or above the cap, the slot is lost before the watchdog can
-abort. `doctor` reads the live cap, takes two `pg_current_wal_lsn()` samples a few seconds apart
-(plus the `pg_stat_wal` average since its last reset, PG14+) and prints how long a stalled
-subscriber needs to reach the cap and the watchdog limit; it warns when the watchdog cannot fire
-first. `watch` prints the cap once at start and warns on the same condition. Fix it by lowering
-`watchdog.maxRetainedWalMb` below the cap (the warning suggests 75% of it, leaving room for the
-poll interval and for Postgres enforcing the cap only at checkpoint time), or by raising the cap
-where the platform allows it: on Supabase `supabase postgres-config update --remote=<ref>
---experimental --config max_slot_wal_keep_size=<n>GB` (CLI only, no restart; the extra WAL needs
-source disk headroom). The rate is a worst case between a short sample and a long average, not a
-forecast.
+**Slot retention cap vs the watchdog.** The watchdog protects the source disk by aborting `watch`
+when the slot retains too much WAL. The source can also cap retention itself with
+`max_slot_wal_keep_size` (MB, `-1` = unlimited, the Postgres default): past the cap, at the next
+checkpoint, Postgres removes WAL the subscriber has not read and marks the slot
+`wal_status = lost`. A lost slot cannot resume, so the migration restarts from a new copy. If the
+watchdog limit is at or above the cap, the slot is lost before the watchdog can abort.
+
+The watchdog limit comes from one of three places, and `doctor` and `watch` both say which:
+
+| `watchdog.maxRetainedWalMb` | Source `max_slot_wal_keep_size` | Limit in force |
+|---|---|---|
+| unset (the default) | a finite value, e.g. 512 | 75% of it (384 for 512): derived, so the watchdog fires first |
+| unset | `-1` (unlimited), unreadable, or no such parameter (PG < 13) | 2048 |
+| set | any | the value you set; `doctor` and `watch` warn when it is at or above a finite cap |
+
+The 75% leaves room for the poll interval and for Postgres enforcing the cap only at checkpoint
+time (a judgment call, not a measurement). An explicit value is never changed. Setting
+`maxRetainedWalMb: 2048` in the config counts as setting it, so a config copied from an older
+example keeps the old behavior and warns against a 512 MB cap: delete the key to get the derived
+limit. On a source capped at 512 MB the effective limit is therefore 384 MB, and a copy whose slot
+retains more aborts there; raise the cap (below) when the copy needs more.
+
+`doctor` reads the live cap, takes two `pg_current_wal_lsn()` samples a few seconds apart (plus the
+`pg_stat_wal` average since its last reset, PG14+) and prints how long a stalled subscriber needs
+to reach the cap and the watchdog limit. `watch` prints the limit, its origin and the cap once at
+start, and warns on the same condition. To fix a warning, lower `watchdog.maxRetainedWalMb` below
+the cap (the warning suggests 75% of it) or raise the cap where the platform allows it: on
+Supabase `supabase postgres-config update --remote=<ref> --experimental --config
+max_slot_wal_keep_size=<n>GB` (CLI only, no restart; the extra WAL needs source disk headroom).
+The rate is a worst case between a short sample and a long average, not a forecast.
 
 What the sources say about the default: Postgres ships `-1`
 (https://www.postgresql.org/docs/current/runtime-config-replication.html). Supabase's Postgres
@@ -327,8 +341,26 @@ image sets `max_slot_wal_keep_size = 512` (MB) in `postgresql.conf` (`supabase/p
 database-size docs say "by default, `max_slot_wal_keep_size` limits this to about 512 MB" under
 the heading "Write Ahead Log (WAL) on the Free Plan"
 (https://supabase.com/docs/guides/platform/database-size). Whether a paid-plan project keeps
-that value was not checked, which is why `doctor` reads the live setting instead of assuming one.
-Against 512 MB, the 2048 MB watchdog default warns.
+that value was not checked, which is why `doctor` and `watch` read the live setting instead of
+assuming one.
+
+**Idle slot timeout (PG18+).** PostgreSQL 18 added `idle_replication_slot_timeout`, a second way
+to lose the slot that ignores how much WAL it retains. The PG18 docs
+(https://www.postgresql.org/docs/18/runtime-config-replication.html) say it invalidates
+replication slots "that have remained inactive (not used by a replication connection) for longer
+than this duration"; the unit is seconds when none is given, `0` (the default) disables it, it is
+set in `postgresql.conf` or on the command line (`pg_settings.context` is `sighup`), and the
+invalidation happens during a checkpoint, so it lags the timeout until the next one (checkpoints
+run at `checkpoint_timeout` intervals). The idle time is measured from `pg_replication_slots.inactive_since`. It
+does not apply to slots that do not reserve WAL or to slots synced onto a standby. On a PG 18.7
+scratch server a logical slot with no connection read `wal_status = lost`,
+`invalidation_reason = idle_timeout` after a checkpoint past a 2 s timeout, while a logical slot a
+`pg_recvlogical` was streaming stayed `reserved`. PG17 has no such parameter
+(`unrecognized configuration parameter`), so pgmig reads it from `pg_settings` by name, which
+returns no row on PG13-17 instead of raising. `doctor` warns when it is nonzero, quoting the value
+and what it means: a subscription that is stopped or disabled, or a pause between `replicate` and
+`watch`, longer than the timeout loses the slot. `watch` prints it once at start when nonzero.
+Keep the subscription running, or set it to `0` on the source where the platform allows it.
 
 ### Step 4: Stop writes to the source
 
@@ -994,8 +1026,9 @@ bun start rehearse writer --ledger ledger/written_ids.log
 | `bootstrap` fails in `dump schema` with `pg_dump: error: query failed: ERROR: out of shared memory` (hint `max_locks_per_transaction`); `doctor` reports `source lock table too small for pg_dump` | `pg_dump` runs in one transaction and sends `LOCK TABLE ... IN ACCESS SHARE MODE` for every plain and partitioned table it dumps (indexes, TOAST tables and sequences take none; `pg_dump` 15 also locks each view while dumping it, 16 and later do not), holding all of them until it ends, plus about 153 system-catalog locks of its own (measured on `pg_dump` 15 to 18). The source's lock table holds `max_locks_per_transaction x (max_connections + autovacuum workers + max_worker_processes + max_wal_senders + 2 + max_prepared_transactions)` entries (PG17) and the table count is past it. Measured on PG 17.12 with 2,752 nominal entries, `pg_dump` still ran to 4,800 tables and failed at 4,900, so `doctor`'s figure is the nominal limit and the server can hold more, unguaranteed. | Raise `max_locks_per_transaction` on the source to the value `doctor` prints and restart (server start only; Supabase: `supabase postgres-config update --remote=<ref> --experimental --config max_locks_per_transaction=<n>`). If the source cannot restart, dump in batches by hand: `bootstrap` has no schema-batch option (it runs one `pg_dump` over every app schema, plus the managed ones with `--all-schemas`), so run `pg_dump --schema-only --schema=<name>` per group of schemas (each run is its own transaction) and load the files onto the target yourself in place of bootstrap's schema step. |
 | `doctor` warns that source and target run different C libraries (glibc vs musl) while a libc locale is in use | A musl-based database (`postgres:*-alpine`) reports `datcollate en_US.utf8` like a glibc one, but musl's `strcoll` is `strcmp`, so it orders text by codepoint. Measured 2026-12-04, `postgres:17-alpine` against `postgres:17-bookworm`: `'a' < 'B'` is false against true, and `pg_collation` holds only `C` and `POSIX` as libc rows (glibc: also `C.utf8`, `en_US`, `en_US.utf8`). The default-locale line compares names, provider and library version, and musl reports no version, so it reports a match. With C or ICU defaults on both sides the library line is `ok`, not a warning. A logical copy builds the target's indexes itself, so nothing corrupts, but `ORDER BY`, `<`/`>` and range scans on text differ after cutover. | Use a target on the same C library (a glibc image such as `postgres:*-bookworm`, or Supabase), or make the order explicit: an ICU collation (the Alpine images ship ICU) or `COLLATE "C"` where codepoint order is what the application relies on. |
 | `doctor` reports extension version mismatch between source and target | An extension is installed on both sides but at different versions. The target may have a newer version that is not backward-compatible. | Update the extension on the target: `ALTER EXTENSION <name> UPDATE TO '<version>';` or match the source version. |
-| `watch` aborts: `WAL watchdog: slot retains ...MB > ...MB limit` | The replication slot is retaining too much WAL on the source, filling up disk space. The watchdog aborts to prevent the source from running out of disk. | Speed up the initial copy (check for slow tables, especially those with STORED generated columns), or raise the watchdog limit (`watchdog.maxRetainedWalMb` in config) - but keep it below the source's `max_slot_wal_keep_size`, which `doctor` prints, or the slot is lost before the watchdog can fire. |
-| `doctor` or `watch` warns `watchdog.maxRetainedWalMb=... is at or above the source's max_slot_wal_keep_size=...MB` | The source drops the slot (`wal_status=lost`) once it retains more than `max_slot_wal_keep_size`, so a watchdog limit at or above that value never fires first. The pgmig default (2048) is above the 512 MB that Supabase's Postgres image sets. | Lower `watchdog.maxRetainedWalMb` below the cap (the warning suggests 75% of it), or raise the cap where the platform allows (Supabase: `supabase postgres-config update --remote=<ref> --experimental --config max_slot_wal_keep_size=<n>GB`; needs source disk headroom). |
+| `watch` aborts: `WAL watchdog: slot retains ...MB > ...MB limit (...)` | The replication slot is retaining too much WAL on the source, filling up disk space. The watchdog aborts to prevent the source from running out of disk. The parenthesis says where the limit came from: set in `watchdog.maxRetainedWalMb`, 75% of the source's `max_slot_wal_keep_size` (unset), or the 2048 default. | Speed up the initial copy (check for slow tables, especially those with STORED generated columns), or raise the watchdog limit (`watchdog.maxRetainedWalMb` in config) - but keep it below the source's `max_slot_wal_keep_size`, which `doctor` prints, or the slot is lost before the watchdog can fire. |
+| `doctor` or `watch` warns `watchdog.maxRetainedWalMb=... is at or above the source's max_slot_wal_keep_size=...MB` | The source drops the slot (`wal_status=lost`) once it retains more than `max_slot_wal_keep_size`, so a watchdog limit at or above that value never fires first. This only happens for a value you set: with the key unset the limit is 75% of the cap. A config copied from an older example carries `maxRetainedWalMb: 2048`, above the 512 MB that Supabase's Postgres image sets. | Delete `watchdog.maxRetainedWalMb` to derive the limit (75% of the cap), or set it below the cap, or raise the cap where the platform allows (Supabase: `supabase postgres-config update --remote=<ref> --experimental --config max_slot_wal_keep_size=<n>GB`; needs source disk headroom). |
+| `doctor` warns `source idle_replication_slot_timeout=...s` (PG18+) | The source invalidates a slot that is inactive (not used by a replication connection) for longer than this, at the next checkpoint, whatever the slot retains. A stopped or disabled subscription, or a pause between `replicate` and `watch`, longer than the timeout loses the slot (`wal_status=lost`, `invalidation_reason=idle_timeout`). | Keep the subscription running, or set `idle_replication_slot_timeout = 0` (the default) on the source where the platform allows it. If the slot is already lost, `teardown` and start again. |
 | `watch` aborts: `replication slot INVALIDATED (wal_status=lost)` | The source recycled WAL the subscriber had not read (the slot passed `max_slot_wal_keep_size`, or was invalidated by another cause). A lost slot cannot resume. | `teardown`, fix the cause (see the row above and `doctor`'s time-to-loss line), and start again from `replicate`. |
 | `provision` fails with `capacity` error | The target region does not have capacity at the requested compute size. | Try a smaller compute size, or choose a different region. Check capacity before the migration window. |
 | `pg_cron` jobs fire on the target before cutover, modifying data that should not be touched yet | The target already has `pg_cron` enabled and the cron jobs from the source schema were restored by `bootstrap`. The jobs start running immediately on the target. | Before running `bootstrap`, pause cron jobs at the watermark. Add cron jobs to the target only **after** cutover. `doctor` warns about `cron.job` if it detects it. |
@@ -1119,7 +1152,7 @@ src/
     run.ts            autonomous pipeline runner (CI/Lambda entry point)
     preflight.ts      read-only gate checks
     checks.ts         shared preflight/doctor SQL (subscribe grant, replication capacity)
-    slot-retention.ts max_slot_wal_keep_size vs the watchdog: cap read, WAL rate, time-to-loss, doctor/watch lines
+    slot-retention.ts max_slot_wal_keep_size vs the watchdog (limit derived from the cap when unset), PG18 idle_replication_slot_timeout, WAL rate, time-to-loss, doctor/watch lines
     subscription-stats.ts  version-aware pg_stat_subscription_stats error counters for watch
     replicate.ts      publication + slot + subscription
     watch.ts          sync-state poll + WAL bloat watchdog

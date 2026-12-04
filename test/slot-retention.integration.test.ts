@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { ConfigSchema } from "../src/config.ts";
 import { connect, type Db } from "../src/db.ts";
-import { checkSlotRetention, measureWalRate, readSlotCap } from "../src/steps/slot-retention.ts";
+import {
+  checkSlotRetention,
+  measureWalRate,
+  readIdleSlotTimeout,
+  readSlotCap,
+} from "../src/steps/slot-retention.ts";
 import { createErrorCounterReader, pickErrorColumns } from "../src/steps/subscription-stats.ts";
 
 /**
@@ -36,6 +41,36 @@ const cfg = (watchdogMb: number) =>
     watchdog: { maxRetainedWalMb: watchdogMb },
   });
 
+/** Same shape as `cfg`, with watchdog.maxRetainedWalMb unset. */
+const cfgUnset = () =>
+  ConfigSchema.parse({
+    source: { ref: "a".repeat(20) },
+    target: { ref: "b".repeat(20) },
+    replication: { tables: ["public.t"], slot: "pgmig_itest_retention_slot" },
+    reconcile: { tables: [{ name: "public.t" }] },
+    watchdog: {},
+  });
+
+/** The server's major version (server_version_num / 10000). */
+const serverMajor = async (db: Db) => {
+  const [v] = await db.unsafe("SHOW server_version_num");
+  return Math.floor(Number(v?.server_version_num) / 10_000);
+};
+
+/** ALTER SYSTEM SET idle_replication_slot_timeout (PG18+ only) and wait for this backend. */
+const setIdleTimeout = async (seconds: number) => {
+  await source.unsafe(`ALTER SYSTEM SET idle_replication_slot_timeout = ${seconds}`);
+  await source.unsafe("SELECT pg_reload_conf()");
+  for (let i = 0; i < 50; i++) {
+    const [r] = await source.unsafe(
+      "SELECT setting FROM pg_settings WHERE name = 'idle_replication_slot_timeout'",
+    );
+    if (r?.setting === String(seconds)) return;
+    await new Promise((res) => setTimeout(res, 100));
+  }
+  throw new Error(`idle_replication_slot_timeout did not become ${seconds}`);
+};
+
 /** ALTER SYSTEM to `mb` (-1 = unlimited), reload, and wait for this backend to see it. */
 const setCap = async (mb: number) => {
   await source.unsafe(`ALTER SYSTEM SET max_slot_wal_keep_size = ${mb}`);
@@ -63,6 +98,8 @@ d("slot retention and subscription stats against a live server", () => {
 
   afterAll(async () => {
     await source.unsafe("ALTER SYSTEM RESET max_slot_wal_keep_size");
+    // PG18+ only: on an older server the parameter is unknown and RESET raises.
+    await source.unsafe("ALTER SYSTEM RESET idle_replication_slot_timeout").catch(() => {});
     await source.unsafe("SELECT pg_reload_conf()");
     await target.unsafe(`ALTER SUBSCRIPTION ${SUB} SET (slot_name = NONE)`).catch(() => {});
     await target.unsafe(`DROP SUBSCRIPTION IF EXISTS ${SUB}`).catch(() => {});
@@ -106,14 +143,72 @@ d("slot retention and subscription stats against a live server", () => {
       ok: (msg: string) => out.push({ level: "ok", msg }),
       warn: (msg: string) => out.push({ level: "warn", msg }),
     };
+    // PG18+ adds an idle_replication_slot_timeout line; this test is about the cap line.
+    const capLines = () => out.filter((o) => o.msg.includes("max_slot_wal_keep_size"));
     await checkSlotRetention(source, cfg(2048), sink, { sampleMs: 300 });
-    expect(out).toHaveLength(1);
-    expect(out[0]?.level).toBe("warn");
-    expect(out[0]?.msg).toContain("max_slot_wal_keep_size=512MB");
+    expect(capLines()).toHaveLength(1);
+    expect(capLines()[0]?.level).toBe("warn");
+    expect(capLines()[0]?.msg).toContain("max_slot_wal_keep_size=512MB");
 
     out.length = 0;
     await checkSlotRetention(source, cfg(256), sink, { sampleMs: 300 });
-    expect(out[0]?.level).toBe("ok");
+    expect(capLines()[0]?.level).toBe("ok");
+  }, 30_000);
+
+  test("checkSlotRetention with watchdog.maxRetainedWalMb unset derives 75% of the cap (work-pgmig#38)", async () => {
+    await setCap(512);
+    const out: { level: string; msg: string }[] = [];
+    const sink = {
+      ok: (msg: string) => out.push({ level: "ok", msg }),
+      warn: (msg: string) => out.push({ level: "warn", msg }),
+    };
+    await checkSlotRetention(source, cfgUnset(), sink, { sampleMs: 300 });
+    const cap = out.filter((o) => o.msg.includes("max_slot_wal_keep_size=512MB"));
+    expect(cap).toHaveLength(1);
+    expect(cap[0]?.level).toBe("ok");
+    expect(cap[0]?.msg).toContain("384MB, 75% of the cap");
+
+    out.length = 0;
+    await setCap(-1);
+    await checkSlotRetention(source, cfgUnset(), sink, { sampleMs: 300 });
+    expect(out.find((o) => o.msg.includes("unlimited"))?.msg).toContain("2048MB, default");
+  }, 30_000);
+
+  test("readIdleSlotTimeout: absent before PG18, else the live value in seconds (work-pgmig#39)", async () => {
+    const major = await serverMajor(source);
+    if (major < 18) {
+      // pg_settings has no such row: the read must not raise like SHOW would.
+      expect(await readIdleSlotTimeout(source)).toEqual({ kind: "absent" });
+      const show = async () => {
+        await source.unsafe("SHOW idle_replication_slot_timeout");
+      };
+      await expect(show()).rejects.toThrow(/unrecognized configuration parameter/);
+      const out: { level: string; msg: string }[] = [];
+      const sink = {
+        ok: (msg: string) => out.push({ level: "ok", msg }),
+        warn: (msg: string) => out.push({ level: "warn", msg }),
+      };
+      await setCap(-1);
+      await checkSlotRetention(source, cfgUnset(), sink, { sampleMs: 300 });
+      expect(out.some((o) => o.msg.includes("idle_replication_slot_timeout"))).toBe(false);
+      return;
+    }
+    expect(await readIdleSlotTimeout(source)).toEqual({ kind: "disabled" });
+    await setIdleTimeout(600);
+    expect(await readIdleSlotTimeout(source)).toEqual({ kind: "timeout", seconds: 600 });
+    const out: { level: string; msg: string }[] = [];
+    const sink = {
+      ok: (msg: string) => out.push({ level: "ok", msg }),
+      warn: (msg: string) => out.push({ level: "warn", msg }),
+    };
+    await setCap(-1);
+    await checkSlotRetention(source, cfgUnset(), sink, { sampleMs: 300 });
+    const idle = out.filter((o) => o.msg.includes("idle_replication_slot_timeout"));
+    expect(idle).toHaveLength(1);
+    expect(idle[0]?.level).toBe("warn");
+    expect(idle[0]?.msg).toContain("idle_replication_slot_timeout=600s");
+    await setIdleTimeout(0);
+    expect(await readIdleSlotTimeout(source)).toEqual({ kind: "disabled" });
   }, 30_000);
 
   test("the error-counter columns on this server match the catalog and read as 0", async () => {
