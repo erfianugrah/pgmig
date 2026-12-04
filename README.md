@@ -566,8 +566,8 @@ bun start upgrade lab --capture-dir capture --runs 3 --keep --prod-bytes 1000000
 ### Step C4: Upgrade verify (prove data-identical)
 
 ```bash
-SOURCE_DB_URL="postgresql://localhost:5433/pre" \
-  TARGET_DB_URL="postgresql://localhost:5434/post" \
+SOURCE_DB_URL="postgres://postgres:postgres@localhost:55440/postgres" \
+  TARGET_DB_URL="postgres://postgres:postgres@localhost:55441/postgres" \
   bun start upgrade verify
 ```
 
@@ -592,28 +592,30 @@ upgraded cluster, each printed as `OK`, `WARN`, `FAIL` or `NOT RUN`; only `FAIL`
 | `sequences` | every column-owned sequence (serial and identity) has `last_value >= max(column)`; a sequence behind its table means duplicate-key errors after cutover (the fix is printed) |
 | `invalid-indexes` | `pg_index.indisvalid` or `indisready` false |
 | `collation` | recorded collation versions (`pg_database.datcollversion` on PG15+, `pg_collation.collversion`) against the installed ones: a mismatch means indexes on text columns need a `REINDEX` |
-| `server-log` | counts SQLSTATE `XX000`/`XX001`/`XX002` and the messages `could not access status of transaction`, `uncommitted xmin`, `missing chunk number`, `unexpected chunk number`, `invalid page in block`, `contains unexpected zero page` in the server log (needs `pg_ls_logdir` + `pg_read_binary_file`, i.e. superuser, or `pg_monitor` plus `GRANT EXECUTE ON FUNCTION pg_read_binary_file(text, bigint, bigint)`, and a `log_directory`); otherwise `NOT RUN` with the `grep` to run by hand. `--log-since 'YYYY-MM-DD HH:MM:SS'` skips lines before a fix. `uncommitted xmin` (a tuple hinted committed whose xmin `pg_xact` reports aborted) only surfaces when VACUUM tries to freeze it; a clean amcheck run did not catch it in the case this gate comes from, so the log is what flags it |
+| `server-log` | counts SQLSTATE `XX000`/`XX001`/`XX002` and the messages `could not access status of transaction`, `uncommitted xmin`, `missing chunk number`, `unexpected chunk number`, `invalid page in block`, `contains unexpected zero page`, `contains corrupted page at block` in the server log (a message or `XX001`/`XX002` is `FAIL`; `XX000` alone is `WARN`, since it is the code of any internal error; needs `pg_ls_logdir` + `pg_read_binary_file`, i.e. superuser, or `pg_monitor` plus `GRANT EXECUTE ON FUNCTION pg_read_binary_file(text, bigint, bigint)`, and a `log_directory`); otherwise `NOT RUN` with the `grep` to run by hand. `--log-since 'YYYY-MM-DD HH:MM:SS'` skips lines before a fix. `uncommitted xmin` (a tuple hinted committed whose xmin `pg_xact` reports aborted) only surfaces when VACUUM tries to freeze it; a clean amcheck run did not catch it in the case this gate comes from, so the log is what flags it |
 | `freeze` | `age(datfrozenxid)` per database, appended with a timestamp to `<out-dir>/freeze-progress.json`; a re-run at least 24 h later reports whether `datfrozenxid` advanced and `FAIL`s when it did not although the age is past `autovacuum_freeze_max_age` |
 
 The checks run against the one database in `TARGET_DB_URL`; run verify once per database for amcheck,
 sequences, indexes and collations (freeze and the log are cluster-wide). The full result is written to
-`<out-dir>/integrity-<epoch>.json` (mount `--out-dir` in a `docker run --rm` container). If reconcile
+`<out-dir>/integrity-<epoch-ms>.json` (mount `--out-dir` in a `docker run --rm` container). If reconcile
 dies reading a damaged row, the gate still runs and verify fails.
 
-**Expected output (pass):**
+**Expected output (pass), abridged; the lines are the ones `src/upgrade/verify.ts` prints:**
 ```
-VERIFY PASSED -- all tables checksum-identical
-Extensions: 3/3 versions match
-Auth schema: 2 tables, 142 rows, no issues
+✓ extension versions identical on both sides
+✓ auth.users: pre-upgrade 142 vs upgraded 142
+✓ VERIFY PASSED - upgraded cluster is data-identical
 ```
 
-**Expected output (fail):**
+**Expected output (fail), abridged:**
 ```
-RECONCILE FAILED -- 1 bucket mismatch
-  Table public.users: row id=42 hash_diff
-  Extension pgjwt: source has 1.0, target has 1.1
+⚠ extension pgjwt: pre-upgrade 1.0 -> upgraded 1.1 (expected on a major jump - ...)
+✗ RECONCILE FAILED - see mismatched buckets / examples above
 ✗ VERIFY FAILED
 ```
+
+An extension version change is a warning and does not fail verify on its own; a reconcile
+mismatch, a row-count difference on an auth table or a `FAIL` from the integrity gate does.
 
 ---
 
@@ -956,10 +958,10 @@ bun start rehearse writer --ledger ledger/written_ids.log
 | `upgrade doctor` fails on `operator does not exist: public.ltree = public.ltree` (or hstore, ...) | pg_dump saves `search_path = ''` and writes `IS DISTINCT FROM`, `NULLIF` and simple `CASE` without an operator name, so the restore finds only `pg_catalog` operators. citext restores without error but compares as text. | Cast both sides to text, or write the comparison with a qualified operator (`a OPERATOR(public.=) b`), then recreate the trigger, constraint, index, policy or view before the upgrade. |
 | `bootstrap` fails with `out of shared memory` (SQLSTATE 53200, hint `max_locks_per_transaction`); `doctor` reports `target lock table too small` | The schema restore is one transaction (`psql --single-transaction`), and every relation it creates (tables, indexes, sequences, views, TOAST tables) keeps its lock until the commit. The target's lock table holds `max_locks_per_transaction x (max_connections + autovacuum workers + max_worker_processes + max_wal_senders + 2 + max_prepared_transactions)` entries (PG17), and the schema needs more. | Raise `max_locks_per_transaction` on the target to the value `doctor` prints and restart (server start only). On Supabase: `supabase postgres-config update --remote=<ref> --experimental --config max_locks_per_transaction=<n>`. |
 | `doctor` reports extension version mismatch between source and target | An extension is installed on both sides but at different versions. The target may have a newer version that is not backward-compatible. | Update the extension on the target: `ALTER EXTENSION <name> UPDATE TO '<version>';` or match the source version. |
-| `watch` aborts: `WAL watchdog: retained WAL exceeds limit` | The replication slot is retaining too much WAL on the source, filling up disk space. The watchdog aborts to prevent the source from running out of disk. | Either increase the watchdog limit (`watchdog.maxRetainedWalMb` in config) or speed up the initial copy (check for slow tables, especially those with STORED generated columns). |
+| `watch` aborts: `WAL watchdog: slot retains <N>MB > <M>MB limit` | The replication slot is retaining too much WAL on the source, filling up disk space. The watchdog aborts to prevent the source from running out of disk. | Either increase the watchdog limit (`watchdog.maxRetainedWalMb` in config) or speed up the initial copy (check for slow tables, especially those with STORED generated columns). |
 | `provision` fails with `capacity` error | The target region does not have capacity at the requested compute size. | Try a smaller compute size, or choose a different region. Check capacity before the migration window. |
 | `pg_cron` jobs fire on the target before cutover, modifying data that should not be touched yet | The target already has `pg_cron` enabled and the cron jobs from the source schema were restored by `bootstrap`. The jobs start running immediately on the target. | Before running `bootstrap`, pause cron jobs at the watermark. Add cron jobs to the target only **after** cutover. `doctor` warns about `cron.job` if it detects it. |
-| `pgsodium` / vault root key not carried by dump/restore | The `pgsodium` root key is stored outside the database (in the Supabase platform) and is not included in any dump file. | Copy the key via the API: `GET /pgsodium` -> `PUT /pgsodium`. Only needed if you use column encryption / Vault. |
+| `pgsodium` / vault root key not carried by dump/restore | The `pgsodium` root key is stored outside the database (in the Supabase platform) and is not included in any dump file. | Copy the key via the Management API (`GET /v1/projects/{ref}/pgsodium` on the source -> `PUT` on the target) while the source is still active, before anything is encrypted on the target: a target's own Vault data becomes undecryptable once its key is replaced, which is why `provision` does not do it. Only needed if you use column encryption / Vault. |
 | Initial copy is very slow (e.g. ~11 MiB/s instead of ~80 MiB/s) | A table has a STORED generated column (e.g. a `tsvector` column for full-text search). Generated columns are recomputed per row on the subscriber during the initial copy, which is CPU-bound. Measured: **~7x slower** with the generated column. | For very large tables, define the generated column as a plain column on the target during sync, then convert it to generated after the copy completes. Or budget the extra hours. |
 | `bootstrap` fails with `permission denied` or `must be superuser` | The database user does not have sufficient privileges to run `pg_dump` / `pg_dumpall` / `psql` with the required flags. On Supabase, the `postgres` role is not a superuser. | `bootstrap` is aware of Supabase's supautils restrictions. It filters out superuser-only objects (event triggers, `COMMENT ON EXTENSION`, publications, FDW grants) that would cause the restore to abort. Ensure you are using the direct host (not pooler) and the `postgres` role. |
 
@@ -974,8 +976,8 @@ opt in to mutations.
 
 - `doctor`, `preflight`, `reconcile`, `status`, `watch`, `upgrade doctor` -- **never modify anything**.
 - `bootstrap`, `provision`, `claim` -- **preview only** by default. Add `--confirm` to apply.
-- `config-sync` -- **diff only** by default. Add `--dry-run` to preview, then run without it to
-  apply (but even then, secrets are stripped by default).
+- `config-sync` -- **applies** by default. Add `--dry-run` to see the diff without applying;
+  secrets are stripped either way unless `configSync.secrets` is set.
 - `translate` -- **write only** by default. Add `--apply` to apply to the target.
 - `cutover`, `teardown` -- these are **destructive** by design. `cutover` drops the subscription
   (replication stops permanently). `teardown` drops the subscription, slot, and publication.

@@ -42,7 +42,9 @@ const sqlLit = (s: string) => `'${s.replace(/'/g, "''")}'`;
  * WHERE fragment for the pg_class row `c` (joined to pg_namespace `n`): the relations pg_dump
  * writes into the schema file and the restore creates. Skips system schemas, the managed schemas
  * of a Supabase source and extension members (CREATE EXTENSION creates those outside the dump).
- * simplify: a sequence owned by an extension table is still counted (slight over-count).
+ * simplify: a sequence owned by an extension table is still counted (slight over-count). If a
+ * target ever sits within that margin of its lock capacity, exclude sequences whose owning table
+ * is an extension member.
  */
 function dumpedRelationFilter(c: string, n: string, supabaseSource: boolean): string {
   return `

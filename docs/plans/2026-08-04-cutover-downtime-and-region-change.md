@@ -6,7 +6,11 @@
 > which rewrote `src/steps/cutover.ts` (initial-sync gate, missing-slot error, NULL-lag
 > handling) and added `test/cutover.test.ts`. The code tasks (1-7) were re-dry-run against
 > ee76ef2; Part C (Tasks 7-12) adds the 100+ GiB rehearsal, whose live Tasks 8-12 cannot be
-> dry-run.
+> dry-run. Cards: work-pgmig#1 (downtime), #2 (region-change recipe), #3 (100+ GiB rehearsal),
+> all parked. Stocktake 2026-12-03 after 027aa71: none of the tasks shipped; since ee76ef2,
+> `cutover.ts` changed once (e82168e: auth rows reloaded at cutover), and `replicate` gained the
+> `--confirm-target-aligned` guard for `copyData:false` (work-pgmig#34), which a region move
+> that seeds the target by clone has to pass. Re-dry-run Tasks 1-7 before starting them.
 
 **Goal:** give pgmig a measured downtime number per cutover, persisted across runs and readable
 from `status`; turn "change my project's region" into a named, sequenced recipe whose
