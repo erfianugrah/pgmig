@@ -805,9 +805,12 @@ export async function checkTargetParity(
   target: Db,
   secrets: Pick<Secrets, "SOURCE_DB_URL" | "TARGET_DB_URL">,
   s: Sink,
+  opts: { allSchemas?: boolean } = {},
 ): Promise<void> {
   log.step("doctor: source vs target (lock table, locale, C library, architecture)");
-  const supabaseSource = isSupabaseSource(secrets.SOURCE_DB_URL);
+  // `bootstrap --all-schemas` dumps the managed schemas too, so the Supabase schema exclusion the
+  // checks below apply is off then (work-pgmig#41).
+  const supabaseSource = isSupabaseSource(secrets.SOURCE_DB_URL) && !opts.allSchemas;
   const tgt = classifyConn(secrets.TARGET_DB_URL);
   const guard = async (label: string, run: () => Promise<void>) => {
     try {

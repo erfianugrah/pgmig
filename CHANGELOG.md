@@ -45,9 +45,13 @@ versions may carry behaviour changes.
 - **`doctor` sizes the source's lock table for `bootstrap`'s `pg_dump`**
   (work-pgmig#37). `pg_dump` opens one transaction and takes an `ACCESS SHARE`
   lock on every plain and partitioned table it dumps (indexes, TOAST tables,
-  sequences, views and matviews are not in its `LOCK TABLE` list: `pg_dump.c`
-  `getTables`, REL_16 to REL_18; `pg_dump` 15 also locked each view while
-  dumping it), plus about 153 system-catalog locks of its own, all held to the end;
+  sequences, views, matviews and foreign tables are not in its `LOCK TABLE`
+  list: `pg_dump.c` `getTables`, the same relkind test in REL_14 to REL_18). A
+  PG 15 source server also keeps a lock on each view and matview, whichever
+  `pg_dump` major runs (it is the lock `pg_get_viewdef()` leaves behind on 15;
+  16 and later servers leave none), and `doctor` counts them from the source's
+  `server_version_num`. Plus about 153 system-catalog locks of its own, all
+  held to the end;
   past `max_locks_per_transaction x (MaxBackends + max_prepared_transactions)`
   the dump fails with SQLSTATE 53200. The source section now reports the demand
   against that capacity with the target check's levels (warn from 50%, fail at
@@ -55,7 +59,13 @@ versions may carry behaviour changes.
   because `bootstrap` has no schema-batch option. Measured on PG 17.12 with 2,752
   nominal entries, `pg_dump` ran to 4,800 tables and failed at 4,900: the
   figure is the nominal limit, and the message says the server can hold more,
-  unguaranteed.
+  unguaranteed. `doctor --all-schemas` (new, same meaning as
+  `bootstrap --all-schemas`) puts a Supabase source's managed schemas, about a
+  hundred tables, into the count and into the target-side lock and collation
+  checks; without it only the app schemas are counted, as `bootstrap` dumps them
+  by default. The batch advice now says `bootstrap` dumps every app schema, plus
+  the managed ones with `--all-schemas`, as the README does. (work-pgmig#41,
+  #42)
 - **`doctor` compares the C library of source and target.** A musl target
   (`postgres:*-alpine`) reports `datcollate en_US.utf8` but musl's `strcoll` is
   `strcmp`, so it sorts text by codepoint, which the default-locale line

@@ -178,10 +178,15 @@ program
   .command("doctor")
   .description("automated readiness checklist (config, connectivity, schema, reconcile, target)")
   .option("--source-only", "skip target probing (target not created yet)", false)
+  .option(
+    "--all-schemas",
+    "size the pg_dump lock checks for `bootstrap --all-schemas` (a Supabase source's managed schemas are dumped too)",
+    false,
+  )
   .action((o) => {
     const cfg = loadConfig(program.opts().config);
     const secrets = loadSecrets();
-    doctor(cfg, secrets, { sourceOnly: Boolean(o.sourceOnly) })
+    doctor(cfg, secrets, { sourceOnly: Boolean(o.sourceOnly), allSchemas: Boolean(o.allSchemas) })
       .then((r) => {
         if (r.fail > 0) process.exitCode = 1;
       })

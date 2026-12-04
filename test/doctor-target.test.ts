@@ -790,4 +790,28 @@ describe("checkTargetParity", () => {
     expect(s.out.some((o) => o.msg.includes("x86_64"))).toBe(true);
     expect(s.out.some((o) => o.msg.includes("locale"))).toBe(true);
   });
+
+  test("allSchemas drops the managed-schema exclusion from the relation count (bootstrap --all-schemas)", async () => {
+    const supabase = {
+      SOURCE_DB_URL: "postgresql://postgres:pw@db.abcdefghijklmnop.supabase.co:5432/postgres",
+      TARGET_DB_URL: "postgres://u:p@dst.example.com:5432/postgres",
+    } as Secrets;
+    const relationQueries = async (opts?: { allSchemas?: boolean }) => {
+      const seen: string[] = [];
+      const db = {
+        unsafe: async (sql: string) => {
+          seen.push(sql);
+          throw new Error("stop here, only the statements matter");
+        },
+      } as unknown as Db;
+      await checkTargetParity(db, db, supabase, sink(), opts);
+      return seen.filter((q) => q.includes("FROM pg_class"));
+    };
+    const appOnly = await relationQueries();
+    expect(appOnly.length).toBeGreaterThan(0);
+    for (const q of appOnly) expect(q).toContain("storage");
+    const everything = await relationQueries({ allSchemas: true });
+    expect(everything.length).toBe(appOnly.length);
+    for (const q of everything) expect(q).not.toContain("storage");
+  });
 });

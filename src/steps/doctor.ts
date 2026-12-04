@@ -251,6 +251,11 @@ export async function doctor(
   secrets: Secrets,
   opts: {
     sourceOnly?: boolean;
+    /**
+     * Size the checks for `bootstrap --all-schemas` (same meaning): the managed Supabase schemas
+     * are dumped too, so their tables count toward the lock demand (work-pgmig#41).
+     */
+    allSchemas?: boolean;
     /** Injected for tests; defaults to the real mysql2-backed connector (heterogeneous path). */
     mysqlConnect?: (url: string) => Promise<MySqlConn>;
     /** Injected for tests; defaults to the real mssql-backed connector (heterogeneous path). */
@@ -364,6 +369,7 @@ export async function doctor(
         source,
         {
           supabaseSource: isSupabaseSource(secrets.SOURCE_DB_URL),
+          allSchemas: opts.allSchemas,
           sourceProvider: src.provider,
           sourceRef: src.ref,
         },
@@ -377,7 +383,14 @@ export async function doctor(
       if (tgtReach.ok) {
         ok(`target reachable (${tgt.host})`);
         await targetChecks(source, target, cfg, srcReach.ok, { ok, warn, fail });
-        if (srcReach.ok) await checkTargetParity(source, target, secrets, { ok, warn, fail });
+        if (srcReach.ok)
+          await checkTargetParity(
+            source,
+            target,
+            secrets,
+            { ok, warn, fail },
+            { allSchemas: opts.allSchemas },
+          );
       } else {
         warn(
           `target not reachable yet (${tgt.host}) — expected during prep before it's created: ${reachHint(tgtReach.error, tgt)}`,
