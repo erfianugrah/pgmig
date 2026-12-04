@@ -1,6 +1,8 @@
 import type { Config } from "../config.ts";
 import type { Db } from "../db.ts";
 import { log } from "../log.ts";
+import { announceSlotCap } from "./slot-retention.ts";
+import { createErrorCounterReader } from "./subscription-stats.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -28,6 +30,11 @@ export async function watch(source: Db, target: Db, cfg: Config): Promise<void> 
   let pollCount = 0;
   // Consecutive polls where the subscriber has a worker but the source slot has no walsender.
   let workerWithoutWalsender = 0;
+
+  // The source's slot-retention cap, once: past it Postgres drops the slot, and a watchdog limit
+  // at or above it never fires first (work-pgmig#36).
+  await announceSlotCap(source, maxRetainedWalMb);
+  const errorCounters = createErrorCounterReader(target, subscription);
 
   // Expected copy volume (heap+toast of published tables on the source) so the
   // long initial COPY shows a % instead of a static 0/N for hours. Best-effort.
@@ -92,25 +99,21 @@ export async function watch(source: Db, target: Db, cfg: Config): Promise<void> 
       // bumps these counters while srsubstate stays stuck — the table never reaches
       // 'r' and watch would otherwise just spin to the timeout with no diagnosis.
       // A RISING count is the signal (a single transient at startup is benign).
-      // pg_stat_subscription_stats is PG15+; Supabase is PG15+. Best-effort.
-      try {
-        const [es] = await target`
-        SELECT coalesce(apply_error_count, 0)::bigint AS apply_err,
-               coalesce(sync_error_count, 0)::bigint AS sync_err
-        FROM pg_stat_subscription_stats WHERE subname = ${subscription}`;
-        const applyErr = Number(es?.apply_err ?? 0);
-        const syncErr = Number(es?.sync_err ?? 0);
+      // The reader picks the columns this server has (PG19 renamed sync_error_count to
+      // sync_table_error_count) and logs a failed read once instead of swallowing it; null = no
+      // reading this poll (PG < 15 has no such view).
+      const counters = await errorCounters.read();
+      if (counters) {
+        const { apply: applyErr, sync: syncErr } = counters;
         if (prevApplyErr >= 0 && (applyErr > prevApplyErr || syncErr > prevSyncErr)) {
           log.warn(
-            `subscription ${subscription} is ERRORING (apply_error_count=${applyErr}, ` +
-              `sync_error_count=${syncErr}, both rising) — a worker is restarting in a loop. ` +
-              "Check the subscriber logs (apply/tablesync error) — sync will not progress until fixed.",
+            `subscription ${subscription} is ERRORING (apply errors=${applyErr}, ` +
+              `table-sync errors=${syncErr}, one or both rising) - a worker is restarting in a loop. ` +
+              "Check the subscriber logs (apply/tablesync error) - sync will not progress until fixed.",
           );
         }
         prevApplyErr = applyErr;
         prevSyncErr = syncErr;
-      } catch {
-        /* pg_stat_subscription_stats needs PG15+; skip if unavailable */
       }
 
       // No apply worker attached at all => subscription disabled or crashed and not

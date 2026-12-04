@@ -9,6 +9,20 @@ versions may carry behaviour changes.
 
 ### Added
 
+- **`doctor` checks the source's `max_slot_wal_keep_size` against
+  `watchdog.maxRetainedWalMb`**, and `watch` prints the cap once at start. Past the
+  cap Postgres drops the slot (`wal_status=lost`, no resume), so a watchdog limit
+  at or above it can never fire first. The check reads the live `pg_settings`
+  value (-1 = unlimited; none before PG13), samples `pg_current_wal_lsn()` twice
+  a few seconds apart plus the `pg_stat_wal` average since its last reset (PG14+),
+  and prints how long a stalled subscriber needs to reach the cap and the watchdog
+  limit at the higher of the two rates. It warns when the watchdog limit is at or
+  above the cap, with the fix: set `watchdog.maxRetainedWalMb` below the cap (the
+  warning suggests 75%) or raise the cap where the platform allows. Postgres
+  defaults to -1; Supabase's Postgres image sets 512 MB and the docs name about
+  512 MB under the Free Plan WAL heading, under pgmig's 2048 MB watchdog default.
+  Whether a paid-plan project keeps 512 MB was not checked, so the value is read,
+  never assumed. Live-checked on PG 15 to 19. (work-pgmig#36)
 - **`cutover --with-auth-data`** (also `run --through cutover --with-auth-data`):
   after the lag drain and sequence resync, dumps the source's `auth` rows
   (`auth.schema_migrations` excluded) and, in one transaction on the target,
@@ -95,6 +109,16 @@ versions may carry behaviour changes.
 
 ### Fixed
 
+- **`watch` reads the subscription error counters on PG19 and says when it
+  cannot.** `pg_stat_subscription_stats.sync_error_count` was renamed
+  `sync_table_error_count` in PG19 (postgres commit 3edaf29; `sync_seq_error_count`
+  is new), and the read sat in a bare `catch`, so on PG19 the error-loop warning
+  vanished with no trace and the `apply_error_count` read went with it. The
+  columns are now looked up in the catalog once and the query uses the ones that
+  exist (`sync_error_count` on PG15 to PG18, `sync_table_error_count` on PG19).
+  A failed read logs one warning per run, and a target below PG15 logs one detail
+  line. The warning no longer says "both rising" when either counter rose.
+  (work-pgmig#36)
 - **`upgrade doctor` and `upgrade capture` no longer crash on a PG13 or PG14
   source** with `column "datlocprovider" does not exist`: the ltree reindex check
   named a `pg_database` column that exists only from PG15, so the audit died at

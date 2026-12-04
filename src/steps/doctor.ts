@@ -19,6 +19,7 @@ import {
 import { copyDataFalseWarning } from "./copy-data-guard.ts";
 import { checkTargetParity } from "./doctor-target.ts";
 import { checkSourceRestrictions, type NetDeps } from "./network-check.ts";
+import { checkSlotRetention } from "./slot-retention.ts";
 
 /**
  * `doctor` — an automated, re-runnable readiness checklist.
@@ -554,6 +555,10 @@ async function sourceChecks(source: Db, cfg: Config, s: Sink): Promise<void> {
   // Debezium) can hold WAL retention hostage; undiscovered ones have aborted real migrations
   // the night before cutover.
   await checkForeignReplicationSlots(source, cfg, s);
+
+  // max_slot_wal_keep_size vs the watchdog: below the watchdog limit, Postgres drops the slot
+  // before the watchdog can abort (work-pgmig#36).
+  await checkSlotRetention(source, cfg, s);
 
   // row counts (informational -- drives copy-time + WAL expectations)
   for (const qt of cfg.replication.tables) {

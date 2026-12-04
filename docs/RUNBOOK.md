@@ -315,8 +315,9 @@ bun start preflight
 `doctor` must end `READY` (warnings ok). It confirms: target reachable, target version ≥
 source, target role can `CREATE SUBSCRIPTION`, **target has all source extensions**, **your
 data tables exist on the target (schema loaded)**, which cross-schema FKs need rows moved at
-cutover, and, for a Supabase source with network restrictions, whether the target's address is
-allowed. **Stop if any `✗`.**
+cutover, whether the source's `max_slot_wal_keep_size` sits above `watchdog.maxRetainedWalMb`
+(with a time-to-loss estimate for a stalled subscriber), and, for a Supabase source with network
+restrictions, whether the target's address is allowed. **Stop if any `✗`.**
 
 ---
 
@@ -330,6 +331,15 @@ bun start watch         # polls until all tables srsubstate='r'; aborts if WAL b
 
 `replicate` is idempotent-ish: it skips objects that already exist. If you need to start
 over, run `bun start teardown` first.
+
+> **The watchdog only works if it is below the source's `max_slot_wal_keep_size`.** Past that cap
+> Postgres removes WAL the subscriber has not read and the slot goes `wal_status=lost`, which
+> cannot resume. Supabase's Postgres image sets the cap to 512 MB; pgmig's watchdog default is
+> 2048 MB. `doctor` reads the live cap, measures the WAL rate and prints how long a stalled
+> subscriber needs to reach the cap and the watchdog limit, and warns when the watchdog cannot
+> fire first; `watch` prints the cap at start. Lower `watchdog.maxRetainedWalMb` below the cap, or
+> raise the cap (`supabase postgres-config update --remote=<ref> --experimental --config
+> max_slot_wal_keep_size=<n>GB`, CLI only, no restart, needs source disk headroom).
 
 > **`replication.copyData: false` is refused.** The default (`true`) lets the subscription
 > copy a consistent snapshot, then stream from the slot's LSN. With `false` nothing is copied
@@ -387,7 +397,7 @@ observability stack owns the **app-tier** gates (right). Abort if either trips.
 
 | Phase | Watch (data-plane, this tool) | Watch (app-tier, your dashboards) |
 |---|---|---|
-| Initial copy (`watch`) | WAL retained MB < `watchdog.maxRetainedWalMb`; slot `active`; `wal_status` stays `reserved`/`extended` (not `lost`); `apply_error_count`/`sync_error_count` flat | source DB CPU / disk IOPS / disk latency headroom; source not approaching connection saturation |
+| Initial copy (`watch`) | WAL retained MB < `watchdog.maxRetainedWalMb`; slot `active`; `wal_status` stays `reserved`/`extended` (not `lost`); `apply_error_count`/`sync_error_count` (PG19: `sync_table_error_count`) flat; `watchdog.maxRetainedWalMb` below the source's `max_slot_wal_keep_size` (doctor warns) | source DB CPU / disk IOPS / disk latency headroom; source not approaching connection saturation |
 | Verify (`reconcile` 9b) | `RECONCILE PASSED` (zero mismatched buckets, ledger clean) | - |
 | Lag drain + drop subscription (`cutover` 9c) | lag -> 0 within `--max-lag-wait`; quiesce check reports source WAL **quiescent** (no active write backends) | app confirmed in read-only / down; no client write retries hitting the source |
 | Post-repoint (9e) | sequences resynced (cutover log shows each `setval`) | target p95/p99 latency within X% of source baseline; 5xx < Y; connection pool not spiking from retry storms |
