@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { connect, type Db } from "../src/db.ts";
+import { checkSourceDumpLocks } from "../src/steps/doctor-source-locks.ts";
 import {
   checkArchitecture,
+  checkLibcParity,
   checkLocaleParity,
   checkLockCapacity,
   checkTargetParity,
@@ -71,6 +73,22 @@ d("doctor-target against a live pair", () => {
     // user-defined collation: created by the dump, never reported missing (the source may
     // hold other indexed collations a given target lacks, so only this one is asserted on)
     expect(s.out.some((o) => o.level === "fail" && o.msg.includes("c_copy"))).toBe(false);
+  });
+
+  test("source dump locks: the GUC query and the table count run on the source and give one line", async () => {
+    const s = sink();
+    await checkSourceDumpLocks(source, { supabaseSource: false }, s);
+    expect(s.out).toHaveLength(1);
+    expect(s.out[0]?.msg).toMatch(/lock table|lock-table/);
+    expect(s.out[0]?.msg).not.toContain("could not check");
+  });
+
+  test("libc: version(), the default-locale read and the sort probe run on both servers", async () => {
+    const s = sink();
+    await checkLibcParity(source, target, s);
+    // silent for two servers on the same C library; one line when glibc meets musl
+    expect(s.out.length).toBeLessThanOrEqual(1);
+    for (const o of s.out) expect(o.msg).not.toContain("not measured");
   });
 
   test("architecture: version() parses on both servers", async () => {

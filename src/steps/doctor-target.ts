@@ -8,7 +8,8 @@ import { isSupabaseSource, restoreSchemaCmd, SUPABASE_MANAGED_SCHEMAS } from "./
  *
  *  1. lock-table capacity of the target against the number of relations the schema load creates
  *  2. default-locale and collation parity (and collation library versions)
- *  3. CPU architecture (char signedness)
+ *  3. C library (glibc vs musl): a musl database names a locale but sorts by codepoint
+ *  4. CPU architecture (char signedness)
  *
  * Each check is advisory-or-fail on its own evidence and never throws: a query the connected
  * role may not run becomes one warn line (doctor is tolerant by design).
@@ -46,7 +47,7 @@ const sqlLit = (s: string) => `'${s.replace(/'/g, "''")}'`;
  * target ever sits within that margin of its lock capacity, exclude sequences whose owning table
  * is an extension member.
  */
-function dumpedRelationFilter(c: string, n: string, supabaseSource: boolean): string {
+export function dumpedRelationFilter(c: string, n: string, supabaseSource: boolean): string {
   return `
     AND ${n}.nspname <> 'information_schema' AND ${n}.nspname NOT LIKE 'pg\\_%'
     ${supabaseSource ? `AND ${n}.nspname !~ ${sqlLit(nonAppSchemaRegex())}` : ""}
@@ -81,7 +82,7 @@ export interface LockGucs {
 }
 
 /** Background processes counted in MaxBackends besides the ones the GUCs name. */
-const specialWorkers = (versionNum: number) => (versionNum >= 170000 ? 2 : 1);
+export const specialWorkers = (versionNum: number) => (versionNum >= 170000 ? 2 : 1);
 
 /**
  * MaxBackends as postinit.c computes it (REL_15 .. REL_18): max_connections + autovacuum workers +
@@ -126,6 +127,16 @@ export function suggestedMaxLocks(needed: number, g: LockGucs): number {
   const perLock = maxBackends(g) + g.maxPrepared;
   const want = Math.ceil(needed / LOCK_WARN_FRACTION / perLock);
   return Math.max(Math.ceil(want / 64) * 64, g.maxLocks);
+}
+
+/** The capacity formula with this server's figures filled in, for the check messages. */
+export function describeLockCapacity(g: LockGucs): string {
+  return (
+    `max_locks_per_transaction ${g.maxLocks} x (${maxBackends(g)} backend slots + ` +
+    `${g.maxPrepared} prepared transactions; backend slots = max_connections ${g.maxConnections}` +
+    ` + autovacuum ${g.autovacuumSlots} + max_worker_processes ${g.maxWorkerProcesses}` +
+    ` + max_wal_senders ${g.maxWalSenders} + ${specialWorkers(g.versionNum)} special)`
+  );
 }
 
 export interface RelationRow {
@@ -176,7 +187,7 @@ const relationsSql = (supabaseSource: boolean) => `
   ${dumpedRelationFilter("c", "n", supabaseSource)}
   GROUP BY 1`;
 
-async function readLockGucs(db: Db): Promise<LockGucs> {
+export async function readLockGucs(db: Db): Promise<LockGucs> {
   const [r] = (await db.unsafe(GUCS_SQL)) as Record<string, unknown>[];
   if (!r) throw new Error("no row for lock-table settings");
   return {
@@ -219,7 +230,6 @@ export async function checkLockCapacity(
   const src = summarizeRelations(srcRows);
   const tgt = summarizeRelations(tgtRows);
   const slots = lockTableSlots(g);
-  const backends = maxBackends(g);
 
   if (src.total === 0) {
     s.ok("target lock table: no application relations on the source, nothing to load");
@@ -234,11 +244,7 @@ export async function checkLockCapacity(
   }
   const needed = src.total - tgt.total;
   const { level, pct } = gradeLockLoad(needed, slots, SCHEMA_LOAD_IS_ATOMIC);
-  const capacity =
-    `max_locks_per_transaction ${g.maxLocks} x (${backends} backend slots + ` +
-    `${g.maxPrepared} prepared transactions; backend slots = max_connections ${g.maxConnections}` +
-    ` + autovacuum ${g.autovacuumSlots} + max_worker_processes ${g.maxWorkerProcesses}` +
-    ` + max_wal_senders ${g.maxWalSenders} + ${specialWorkers(g.versionNum)} special)`;
+  const capacity = describeLockCapacity(g);
   if (level === "ok") {
     s.ok(
       `target lock table fits the schema load: ~${fmt(needed)} relation locks of ${fmt(slots)} ` +
@@ -586,7 +592,139 @@ export async function checkLocaleParity(
     );
 }
 
-// ── 3. architecture ───────────────────────────────────────────────────────────────────────────
+// ── 3. C library: glibc vs musl ───────────────────────────────────────────────────────────────
+
+export type Libc = "glibc" | "musl";
+
+/**
+ * C library out of the platform triple in `select version()`: `...-linux-gnu` is glibc,
+ * `...-linux-musl` is musl (the Alpine images: `aarch64-unknown-linux-musl, compiled by gcc
+ * (Alpine 15.2.0)`, read on postgres:17-alpine 2026-12-04). Null where the triple names neither
+ * (macOS, Windows, BSD) or the string has no triple.
+ */
+export function parseLibc(version: string): Libc | null {
+  const triple = version.match(/ on [A-Za-z0-9_]+-([^\s,]+)/)?.[1] ?? "";
+  if (/(^|-)musl/.test(triple)) return "musl";
+  if (/(^|-)gnu/.test(triple)) return "glibc";
+  return null;
+}
+
+export interface LibcSide {
+  libc: Libc | null;
+  /** Default collation provider of the database (libc, icu, builtin). */
+  provider: string;
+  /** datcollate; null when the provider records none. */
+  collate: string | null;
+  /** `'a' < 'B'` under the default collation: true for a locale order, false for codepoint order. */
+  localeAware: boolean | null;
+}
+
+/** C, POSIX and C.UTF-8 order by codepoint under glibc and musl alike. */
+function isCodepointLocale(collate: string | null): boolean {
+  const l = normLocale(collate);
+  return l === null || l === "c" || l.startsWith("c.");
+}
+
+const libcLocaleInUse = (x: LibcSide) => x.provider === "libc" && !isCodepointLocale(x.collate);
+
+function describeSide(label: string, x: LibcSide): string | null {
+  if (!libcLocaleInUse(x)) return null;
+  // musl's strcoll compares bytes whatever the locale says; a measured codepoint order says the same.
+  if (x.localeAware === false || (x.localeAware === null && x.libc === "musl"))
+    return `${label} database names libc locale ${x.collate} but orders text by codepoint`;
+  if (x.localeAware === true) return `${label} database orders text by locale ${x.collate}`;
+  return `${label} database uses libc locale ${x.collate}`;
+}
+
+/**
+ * Compare the C libraries behind two databases whose default collation is a libc locale.
+ *
+ * Why the default-locale line cannot see this: a musl database (postgres:*-alpine) reports
+ * datcollate en_US.utf8 like a glibc one, but musl's `strcoll` is `strcmp`
+ * (https://git.musl-libc.org/cgit/musl/plain/src/locale/strcoll.c, read 2026-12-04), so it orders
+ * text by codepoint. Measured on postgres:17-alpine against postgres:17-bookworm: `'a' < 'B'` is
+ * false against true, `lower('É')` is the same, and pg_collation holds only C and POSIX as libc
+ * rows against C, C.utf8, en_US and en_US.utf8. The sort probe is therefore the evidence; the
+ * library name from `version()` is the explanation and the fallback.
+ *
+ * Returns null when there is nothing to say: same library (or unknown) and the same order.
+ */
+export function libcFinding(
+  src: LibcSide,
+  tgt: LibcSide,
+): { level: "ok" | "warn"; message: string } | null {
+  const flavorsDiffer = src.libc !== null && tgt.libc !== null && src.libc !== tgt.libc;
+  const orderDiffers =
+    libcLocaleInUse(src) &&
+    libcLocaleInUse(tgt) &&
+    src.localeAware !== null &&
+    tgt.localeAware !== null &&
+    src.localeAware !== tgt.localeAware;
+  if (!flavorsDiffer && !orderDiffers) return null;
+  if (!libcLocaleInUse(src) && !libcLocaleInUse(tgt))
+    return {
+      level: "ok",
+      message:
+        `source runs ${src.libc} and target runs ${tgt.libc}, but no libc locale in use ` +
+        "(default collations are C or ICU), so text order does not depend on the C library",
+    };
+
+  const sides = [describeSide("source", src), describeSide("target", tgt)].filter(Boolean);
+  const probe =
+    src.localeAware !== null && tgt.localeAware !== null
+      ? `Sort probe 'a' < 'B' under the default collation: ${src.localeAware} on the source, ` +
+        `${tgt.localeAware} on the target.`
+      : "The sort order was not measured (the probe query failed).";
+  const head = flavorsDiffer
+    ? `source C library is ${src.libc}, target is ${tgt.libc}: ${sides.join("; ")}.`
+    : `default collation orders text differently under the same locale name: ${sides.join("; ")}.`;
+  const fix = flavorsDiffer
+    ? "Create the target on the same C library as the source, or make the order explicit: an ICU " +
+      'collation (locale-aware on any library; the Alpine images ship ICU), COLLATE "C" where ' +
+      "codepoint order is what the application relies on, or a glibc-based image " +
+      "(postgres:*-bookworm) for a locale order."
+    : "The target's C library may not provide the locale (musl-based images, such as the Alpine " +
+      'ones, have none): use an ICU collation, COLLATE "C" where codepoint order is meant, or an ' +
+      "image with the locale installed.";
+  return {
+    level: "warn",
+    message:
+      `${head} ${probe} A logical copy builds every index on the target, so nothing is ` +
+      "corrupted, but ORDER BY, < and > comparisons and range scans on text return a different " +
+      `order after cutover. ${fix}`,
+  };
+}
+
+const SORT_PROBE_SQL = "SELECT ('a'::text < 'B'::text) AS locale_aware";
+
+async function readLibcSide(db: Db): Promise<LibcSide> {
+  const [vRows, locale] = await Promise.all([
+    db.unsafe("SELECT version() AS v") as Promise<{ v: string }[]>,
+    readDbLocale(db),
+  ]);
+  let localeAware: boolean | null = null;
+  try {
+    const [r] = (await db.unsafe(SORT_PROBE_SQL)) as { locale_aware?: unknown }[];
+    const v = r?.locale_aware;
+    localeAware = v === true || v === "t" ? true : v === false || v === "f" ? false : null;
+  } catch {
+    // the library name still decides; the message says the order was not measured
+  }
+  return {
+    libc: parseLibc(String(vRows[0]?.v ?? "")),
+    provider: locale.provider,
+    collate: locale.collate,
+    localeAware,
+  };
+}
+
+export async function checkLibcParity(source: Db, target: Db, s: Sink): Promise<void> {
+  const [sl, tl] = await Promise.all([readLibcSide(source), readLibcSide(target)]);
+  const f = libcFinding(sl, tl);
+  if (f) s[f.level](f.message);
+}
+
+// ── 4. architecture ───────────────────────────────────────────────────────────────────────────
 
 function normalizeArch(a: string): string {
   const l = a.toLowerCase();
@@ -661,14 +799,14 @@ export async function checkArchitecture(source: Db, target: Db, s: Sink): Promis
 
 // ── entry point ───────────────────────────────────────────────────────────────────────────────
 
-/** Run the three source-vs-target checks; one failed query is one warn, never an exception. */
+/** Run the four source-vs-target checks; one failed query is one warn, never an exception. */
 export async function checkTargetParity(
   source: Db,
   target: Db,
   secrets: Pick<Secrets, "SOURCE_DB_URL" | "TARGET_DB_URL">,
   s: Sink,
 ): Promise<void> {
-  log.step("doctor: source vs target (lock table, locale, architecture)");
+  log.step("doctor: source vs target (lock table, locale, C library, architecture)");
   const supabaseSource = isSupabaseSource(secrets.SOURCE_DB_URL);
   const tgt = classifyConn(secrets.TARGET_DB_URL);
   const guard = async (label: string, run: () => Promise<void>) => {
@@ -689,5 +827,6 @@ export async function checkTargetParity(
   await guard("locale and collation parity", () =>
     checkLocaleParity(source, target, { supabaseSource }, s),
   );
+  await guard("C library (glibc vs musl)", () => checkLibcParity(source, target, s));
   await guard("CPU architecture", () => checkArchitecture(source, target, s));
 }

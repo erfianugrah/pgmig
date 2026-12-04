@@ -30,6 +30,29 @@ versions may carry behaviour changes.
   them, then drops the subscription. A failed reload commits nothing and leaves
   the subscription for a re-run. Rows Auth writes between bootstrap and cutover
   were previously lost.
+- **`doctor` sizes the source's lock table for `bootstrap`'s `pg_dump`**
+  (work-pgmig#37). `pg_dump` opens one transaction and takes an `ACCESS SHARE`
+  lock on every plain and partitioned table it dumps (indexes, TOAST tables,
+  sequences, views and matviews are not in its `LOCK TABLE` list: `pg_dump.c`
+  `getTables`, REL_16 to REL_18; `pg_dump` 15 also locked each view while
+  dumping it), plus about 153 system-catalog locks of its own, all held to the end;
+  past `max_locks_per_transaction x (MaxBackends + max_prepared_transactions)`
+  the dump fails with SQLSTATE 53200. The source section now reports the demand
+  against that capacity with the target check's levels (warn from 50%, fail at
+  100%) and remedy: raise the GUC and restart, or dump in batches by hand,
+  because `bootstrap` has no schema-batch option. Measured on PG 17.12 with 2,752
+  nominal entries, `pg_dump` ran to 4,800 tables and failed at 4,900: the
+  figure is the nominal limit, and the message says the server can hold more,
+  unguaranteed.
+- **`doctor` compares the C library of source and target.** A musl target
+  (`postgres:*-alpine`) reports `datcollate en_US.utf8` but musl's `strcoll` is
+  `strcmp`, so it sorts text by codepoint, which the default-locale line
+  (names only) could not see. The check reads the platform triple in
+  `version()` (`...-linux-musl` against `...-linux-gnu`) and probes
+  `'a' < 'B'` under the default collation (false on `postgres:17-alpine`, true
+  on `postgres:17-bookworm`); it warns when the libraries differ and a libc
+  locale other than C/POSIX/C.UTF-8 is the default on either side, or when the
+  same locale name gives two different orders.
 - **`doctor` checks the source's network restrictions** against the target's
   outbound address (Supabase source, valid access token): the target db host's
   AAAA against the source's IPv6 list, with the `--append` command when it is

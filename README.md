@@ -214,10 +214,13 @@ bun start doctor --source-only
 WAL level, replica identity, extension versions, cross-schema foreign keys, and any custom
 Postgres config that won't be replicated. It also reads the source's `max_slot_wal_keep_size`
 and compares it with `watchdog.maxRetainedWalMb` (see "Slot retention cap vs the watchdog" under
-Step 3). Without `--source-only` and with a reachable target it
-also compares source and target: the target's lock-table capacity against the number of relations
-the schema load creates, default locale and the collations behind indexed columns, and CPU
-architecture. Exit code 0 = pass, 1 = fail.
+Step 3), and sizes the source's lock table against the tables `bootstrap`'s `pg_dump` will lock
+(one `ACCESS SHARE` lock per table, all held until the dump's single transaction ends; past capacity
+the dump fails with `out of shared memory`, SQLSTATE 53200). Without `--source-only` and with a
+reachable target it also compares source and target: the target's lock-table capacity against the
+number of relations the schema load creates, default locale and the collations behind indexed
+columns, the C library (glibc vs musl: a musl target such as `postgres:*-alpine` reports
+`en_US.utf8` but sorts text by codepoint), and CPU architecture. Exit code 0 = pass, 1 = fail.
 
 **Expected output (pass):**
 ```
@@ -658,8 +661,9 @@ Every command listed here. Run any of these with `bun start <command>`.
 ```bash
 # Readiness checklist: connection shape, wal_level, replica identity, extension versions,
 # cross-schema FKs, foreign replication slots, max_slot_wal_keep_size vs the watchdog limit (with
-# a time-to-loss estimate), custom GUC overrides; with a target: lock-table
-# capacity vs schema size, locale/collation parity, CPU architecture.
+# a time-to-loss estimate), custom GUC overrides, source lock-table capacity vs the tables pg_dump
+# locks; with a target: target lock-table capacity vs schema size, locale/collation parity,
+# C library (glibc vs musl), CPU architecture.
 # --source-only skips target checks (use when target isn't created yet)
 bun start doctor --source-only
 ```
@@ -989,6 +993,8 @@ bun start rehearse writer --ledger ledger/written_ids.log
 | `upgrade doctor` fails on `operator does not exist: public.ltree = public.ltree` (or hstore, ...) | pg_dump saves `search_path = ''` and writes `IS DISTINCT FROM`, `NULLIF` and simple `CASE` without an operator name, so the restore finds only `pg_catalog` operators. citext restores without error but compares as text. | Cast both sides to text, or write the comparison with a qualified operator (`a OPERATOR(public.=) b`), then recreate the trigger, constraint, index, policy or view before the upgrade. |
 | `watch` warns `could not read pg_stat_subscription_stats ...` | The error-counter read failed once (a permission, a connection or a catalog problem); the warning is printed once per run and error-loop detection is off until a read works. On PG19 the read selects `sync_table_error_count` (renamed from `sync_error_count`, plus a new `sync_seq_error_count`), so a missing-column error points at a server version this pgmig does not know. | Read the message; run `SELECT * FROM pg_stat_subscription_stats` on the target by hand. A target below PG15 has no such view and prints one detail line instead. |
 | `bootstrap` fails with `out of shared memory` (SQLSTATE 53200, hint `max_locks_per_transaction`); `doctor` reports `target lock table too small` | The schema restore is one transaction (`psql --single-transaction`), and every relation it creates (tables, indexes, sequences, views, TOAST tables) keeps its lock until the commit. The target's lock table holds `max_locks_per_transaction x (max_connections + autovacuum workers + max_worker_processes + max_wal_senders + 2 + max_prepared_transactions)` entries (PG17), and the schema needs more. | Raise `max_locks_per_transaction` on the target to the value `doctor` prints and restart (server start only). On Supabase: `supabase postgres-config update --remote=<ref> --experimental --config max_locks_per_transaction=<n>`. |
+| `bootstrap` fails in `dump schema` with `pg_dump: error: query failed: ERROR: out of shared memory` (hint `max_locks_per_transaction`); `doctor` reports `source lock table too small for pg_dump` | `pg_dump` runs in one transaction and sends `LOCK TABLE ... IN ACCESS SHARE MODE` for every plain and partitioned table it dumps (indexes, TOAST tables and sequences take none; `pg_dump` 15 also locks each view while dumping it, 16 and later do not), holding all of them until it ends, plus about 153 system-catalog locks of its own (measured on `pg_dump` 15 to 18). The source's lock table holds `max_locks_per_transaction x (max_connections + autovacuum workers + max_worker_processes + max_wal_senders + 2 + max_prepared_transactions)` entries (PG17) and the table count is past it. Measured on PG 17.12 with 2,752 nominal entries, `pg_dump` still ran to 4,800 tables and failed at 4,900, so `doctor`'s figure is the nominal limit and the server can hold more, unguaranteed. | Raise `max_locks_per_transaction` on the source to the value `doctor` prints and restart (server start only; Supabase: `supabase postgres-config update --remote=<ref> --experimental --config max_locks_per_transaction=<n>`). If the source cannot restart, dump in batches by hand: `bootstrap` has no schema-batch option (it runs one `pg_dump` over every schema), so run `pg_dump --schema-only --schema=<name>` per group of schemas (each run is its own transaction) and load the files onto the target yourself in place of bootstrap's schema step. |
+| `doctor` warns that source and target run different C libraries (glibc vs musl) | A musl-based database (`postgres:*-alpine`) reports `datcollate en_US.utf8` like a glibc one, but musl's `strcoll` is `strcmp`, so it orders text by codepoint. Measured 2026-12-04, `postgres:17-alpine` against `postgres:17-bookworm`: `'a' < 'B'` is false against true, and `pg_collation` holds only `C` and `POSIX` as libc rows (glibc: also `C.utf8`, `en_US`, `en_US.utf8`). The default-locale line compares names only, so it reports a match. A logical copy builds the target's indexes itself, so nothing corrupts, but `ORDER BY`, `<`/`>` and range scans on text differ after cutover. | Use a target on the same C library (a glibc image such as `postgres:*-bookworm`, or Supabase), or make the order explicit: an ICU collation (the Alpine images ship ICU) or `COLLATE "C"` where codepoint order is what the application relies on. |
 | `doctor` reports extension version mismatch between source and target | An extension is installed on both sides but at different versions. The target may have a newer version that is not backward-compatible. | Update the extension on the target: `ALTER EXTENSION <name> UPDATE TO '<version>';` or match the source version. |
 | `watch` aborts: `WAL watchdog: slot retains ...MB > ...MB limit` | The replication slot is retaining too much WAL on the source, filling up disk space. The watchdog aborts to prevent the source from running out of disk. | Speed up the initial copy (check for slow tables, especially those with STORED generated columns), or raise the watchdog limit (`watchdog.maxRetainedWalMb` in config) - but keep it below the source's `max_slot_wal_keep_size`, which `doctor` prints, or the slot is lost before the watchdog can fire. |
 | `doctor` or `watch` warns `watchdog.maxRetainedWalMb=... is at or above the source's max_slot_wal_keep_size=...MB` | The source drops the slot (`wal_status=lost`) once it retains more than `max_slot_wal_keep_size`, so a watchdog limit at or above that value never fires first. The pgmig default (2048) is above the 512 MB that Supabase's Postgres image sets. | Lower `watchdog.maxRetainedWalMb` below the cap (the warning suggests 75% of it), or raise the cap where the platform allows (Supabase: `supabase postgres-config update --remote=<ref> --experimental --config max_slot_wal_keep_size=<n>GB`; needs source disk headroom). |
@@ -1109,7 +1115,8 @@ src/
   mgmt.ts             Supabase Management API client
   steps/
     doctor.ts         automated readiness checklist (pre-migration)
-    doctor-target.ts  doctor's source-vs-target checks: lock-table capacity, locale/collation, CPU architecture
+    doctor-target.ts  doctor's source-vs-target checks: lock-table capacity, locale/collation, C library (glibc vs musl), CPU architecture
+    doctor-source-locks.ts  doctor's source-side check: lock-table capacity against the tables bootstrap's pg_dump locks
     bootstrap.ts      target pre-step: extensions + roles + schema (pg_dump/psql; confirm-gated)
     run.ts            autonomous pipeline runner (CI/Lambda entry point)
     preflight.ts      read-only gate checks

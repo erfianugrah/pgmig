@@ -7,6 +7,7 @@ import {
   type CollationRow,
   charSignedness,
   checkArchitecture,
+  checkLibcParity,
   checkLocaleParity,
   checkLockCapacity,
   checkTargetParity,
@@ -14,13 +15,16 @@ import {
   diffCollations,
   diffDbLocale,
   gradeLockLoad,
+  type LibcSide,
   type LockGucs,
+  libcFinding,
   lockTableSlots,
   maxBackends,
   nonAppSchemaRegex,
   parseArch,
   parseCollation,
   parseDbLocale,
+  parseLibc,
   SCHEMA_LOAD_IS_ATOMIC,
   staleDbLocale,
   suggestedMaxLocks,
@@ -583,6 +587,177 @@ describe("architecture", () => {
     );
     expect(s.out).toHaveLength(1);
     expect(s.out[0]?.level).toBe("warn");
+  });
+});
+
+describe("libc flavor (glibc vs musl)", () => {
+  // Captured 2026-12-04 from `select version()` in the official images.
+  const V_ALPINE =
+    "PostgreSQL 17.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit";
+  const V_DEBIAN =
+    "PostgreSQL 17.12 (Debian 17.12-1.pgdg12+1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit";
+  const V_SUPABASE =
+    "PostgreSQL 17.12 on aarch64-unknown-linux-gnu, compiled by gcc (GCC) 15.2.0, 64-bit";
+
+  test("parseLibc reads the C library out of the platform triple", () => {
+    expect(parseLibc(V_ALPINE)).toBe("musl");
+    expect(parseLibc(V_DEBIAN)).toBe("glibc");
+    expect(parseLibc(V_SUPABASE)).toBe("glibc");
+    // other spellings of the same two triples
+    expect(
+      parseLibc("PostgreSQL 16.4 on x86_64-pc-linux-musl, compiled by gcc (Alpine 13.2.1)"),
+    ).toBe("musl");
+    expect(parseLibc("PostgreSQL 15.1 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 7.3.1")).toBe(
+      "glibc",
+    );
+    expect(parseLibc("PostgreSQL 16.1 on arm-unknown-linux-gnueabihf, compiled by gcc")).toBe(
+      "glibc",
+    );
+  });
+
+  test("parseLibc: platforms without a glibc/musl choice, and strings it cannot read, give null", () => {
+    expect(
+      parseLibc("PostgreSQL 16.4 on aarch64-apple-darwin23.6.0, compiled by Apple clang"),
+    ).toBe(null);
+    expect(parseLibc("PostgreSQL 14.5, compiled by Visual C++ build 1914, 64-bit")).toBeNull();
+    expect(parseLibc("")).toBeNull();
+  });
+
+  // A database whose libc locale is en_US.utf8: aware = 'a' < 'B' under the default collation.
+  const side = (over: Partial<LibcSide> = {}): LibcSide => ({
+    libc: "glibc",
+    provider: "libc",
+    collate: "en_US.utf8",
+    localeAware: true,
+    ...over,
+  });
+  const musl = (over: Partial<LibcSide> = {}) =>
+    side({ libc: "musl", localeAware: false, ...over });
+
+  test("glibc source, musl target, default locale en_US.utf8 on both: warn, the locale name matches but the order does not", () => {
+    const f = libcFinding(side(), musl());
+    expect(f?.level).toBe("warn");
+    const m = f?.message ?? "";
+    expect(m).toContain("glibc");
+    expect(m).toContain("musl");
+    expect(m).toContain("codepoint");
+    expect(m).toContain("'a' < 'B'");
+    expect(m).toContain("target"); // names the codepoint side
+    // remedies: ICU, a glibc image, or an explicit COLLATE "C" for the order the other side had
+    expect(m).toContain("ICU");
+    expect(m).toContain("glibc-based");
+    expect(m).toContain('COLLATE "C"');
+  });
+
+  test("musl source, glibc target: the SOURCE is the codepoint side", () => {
+    const f = libcFinding(musl(), side());
+    expect(f?.level).toBe("warn");
+    expect(f?.message).toContain(
+      "source database names libc locale en_US.utf8 but orders text by codepoint",
+    );
+    expect(f?.message).toContain("target database orders text by locale en_US.utf8");
+  });
+
+  test("a Supabase-style target (glibc, ICU default) behind a musl libc source still warns", () => {
+    const f = libcFinding(musl(), side({ provider: "icu", collate: "en_US.UTF-8" }));
+    expect(f?.level).toBe("warn");
+  });
+
+  test("same C library on both sides: nothing to report", () => {
+    expect(libcFinding(side(), side())).toBeNull();
+    expect(libcFinding(musl(), musl())).toBeNull();
+  });
+
+  test("libraries differ but no libc locale is in use (C or ICU defaults): a pass, no warning", () => {
+    const c = side({ collate: "C", localeAware: false });
+    const f = libcFinding(c, musl({ collate: "C" }));
+    expect(f?.level).toBe("ok");
+    expect(f?.message).toContain("no libc locale in use");
+    const icu = libcFinding(
+      side({ provider: "icu", collate: null, localeAware: true }),
+      musl({ provider: "icu", collate: null, localeAware: true }),
+    );
+    expect(icu?.level).toBe("ok");
+    // C.UTF-8 is codepoint order under both libraries: not a locale in use
+    expect(libcFinding(side({ collate: "C.UTF-8" }), musl({ collate: "C.UTF-8" }))?.level).toBe(
+      "ok",
+    );
+  });
+
+  test("the sort probe alone: same datcollate, libraries unknown, order differs -> warn without naming a library", () => {
+    const f = libcFinding(side({ libc: null }), side({ libc: null, localeAware: false }));
+    expect(f?.level).toBe("warn");
+    expect(f?.message).toContain("codepoint");
+    expect(f?.message).not.toContain("glibc");
+    // identical behaviour on both sides: nothing
+    expect(libcFinding(side({ libc: null }), side({ libc: null }))).toBeNull();
+  });
+
+  test("libraries differ and the probe could not run: still warns, says the order was not measured", () => {
+    const f = libcFinding(side({ localeAware: null }), musl({ localeAware: null }));
+    expect(f?.level).toBe("warn");
+    expect(f?.message).toContain("not measured");
+  });
+
+  // ── through the fake Db ──
+  const dbRow = (collate: string, provider = "c") => ({
+    d: {
+      datlocprovider: provider,
+      datcollate: collate,
+      datctype: collate,
+      datlocale: null,
+      datcollversion: null,
+    },
+    encoding: "UTF8",
+    actual_version: null,
+  });
+  const mk = (version: string, aware: boolean | null, collate = "en_US.utf8") =>
+    fakeDb([
+      ["version()", [{ v: version }]],
+      ["server_version_num", [{ version_num: 170012 }]],
+      ["FROM pg_database", [dbRow(collate)]],
+      ...(aware === null
+        ? []
+        : ([["locale_aware", [{ locale_aware: aware }]]] as [string, unknown[]][])),
+    ]);
+
+  test("checkLibcParity: Debian source, Alpine target (the postgres:17-alpine case): one warn", async () => {
+    const s = sink();
+    await checkLibcParity(mk(V_DEBIAN, true), mk(V_ALPINE, false), s);
+    expect(s.out).toHaveLength(1);
+    expect(s.out[0]?.level).toBe("warn");
+    expect(s.out[0]?.msg).toContain("musl");
+  });
+
+  test("checkLibcParity: same image on both sides is silent", async () => {
+    const s = sink();
+    await checkLibcParity(mk(V_DEBIAN, true), mk(V_SUPABASE, true), s);
+    expect(s.out).toEqual([]);
+  });
+
+  test("checkLibcParity: a failing sort probe does not hide the library difference", async () => {
+    const s = sink();
+    await checkLibcParity(mk(V_DEBIAN, null), mk(V_ALPINE, null), s);
+    expect(s.out).toHaveLength(1);
+    expect(s.out[0]?.level).toBe("warn");
+    expect(s.out[0]?.msg).toContain("not measured");
+  });
+
+  test("checkLibcParity: the probe compares text under the default collation, nothing else", async () => {
+    const seen: string[] = [];
+    const db = {
+      unsafe: async (sql: string) => {
+        seen.push(sql);
+        if (sql.includes("version()")) return [{ v: V_DEBIAN }];
+        if (sql.includes("server_version_num")) return [{ version_num: 170012 }];
+        if (sql.includes("FROM pg_database")) return [dbRow("en_US.utf8")];
+        return [{ locale_aware: true }];
+      },
+    } as unknown as Db;
+    await checkLibcParity(db, db, sink());
+    const probe = seen.find((q) => q.includes("locale_aware")) ?? "";
+    expect(probe).toContain("'a'::text < 'B'::text");
+    expect(probe).not.toMatch(/COLLATE/i);
   });
 });
 

@@ -9,7 +9,7 @@ import { lookupProviderHint } from "../kb/provider-hints.ts";
 import { evalRules } from "../kb/source-prep-eval.ts";
 import { log } from "../log.ts";
 import { MgmtApi } from "../mgmt.ts";
-import { extensionStatements, missingExtensions } from "./bootstrap.ts";
+import { extensionStatements, isSupabaseSource, missingExtensions } from "./bootstrap.ts";
 import {
   checkCustomPostgresConfig,
   checkForeignReplicationSlots,
@@ -17,6 +17,7 @@ import {
   subscribeGrantSQL,
 } from "./checks.ts";
 import { copyDataFalseWarning } from "./copy-data-guard.ts";
+import { checkSourceDumpLocks } from "./doctor-source-locks.ts";
 import { checkTargetParity } from "./doctor-target.ts";
 import { checkSourceRestrictions, type NetDeps } from "./network-check.ts";
 import { checkSlotRetention } from "./slot-retention.ts";
@@ -356,7 +357,19 @@ export async function doctor(
     }
 
     // ── 3. source schema checks ──────────────────────────────────────────
-    if (srcReach.ok) await sourceChecks(source, cfg, { ok, warn, fail });
+    if (srcReach.ok) {
+      await sourceChecks(source, cfg, { ok, warn, fail });
+      // bootstrap's pg_dump locks every table in one transaction: source lock-table capacity
+      await checkSourceDumpLocks(
+        source,
+        {
+          supabaseSource: isSupabaseSource(secrets.SOURCE_DB_URL),
+          sourceProvider: src.provider,
+          sourceRef: src.ref,
+        },
+        { ok, warn, fail },
+      );
+    }
 
     // ── 4. target checks ─────────────────────────────────────────────────
     if (!opts.sourceOnly) {
